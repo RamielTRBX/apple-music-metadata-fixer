@@ -27,6 +27,10 @@ final class AppStorage {
         rootURL.appendingPathComponent("state.json")
     }
 
+    var historyURL: URL {
+        rootURL.appendingPathComponent("history.json")
+    }
+
     var backupsURL: URL {
         rootURL.appendingPathComponent("backups", isDirectory: true)
     }
@@ -52,6 +56,21 @@ final class AppStorage {
         try data.write(to: stateURL, options: .atomic)
     }
 
+    func loadHistory() -> [ManualResolutionRecord] {
+        guard
+            let data = try? Data(contentsOf: historyURL),
+            let records = try? Self.decoder.decode([ManualResolutionRecord].self, from: data)
+        else {
+            return []
+        }
+        return records
+    }
+
+    func saveHistory(_ records: [ManualResolutionRecord]) {
+        guard let data = try? Self.encoder.encode(records) else { return }
+        try? data.write(to: historyURL, options: .atomic)
+    }
+
     func saveBackup(
         previousState: AppState,
         tracks: [TrackSnapshot]
@@ -69,10 +88,10 @@ final class AppStorage {
                     album: $0.album,
                     artist: $0.artist,
                     albumArtist: $0.albumArtist,
-                    sortName: $0.name,
-                    sortAlbum: $0.album,
-                    sortArtist: $0.artist,
-                    sortAlbumArtist: $0.albumArtist
+                    sortName: $0.sortName ?? "",
+                    sortAlbum: $0.sortAlbum ?? "",
+                    sortArtist: $0.sortArtist ?? "",
+                    sortAlbumArtist: $0.sortAlbumArtist ?? ""
                 )
             }
         )

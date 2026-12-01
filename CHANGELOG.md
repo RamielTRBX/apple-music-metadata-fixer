@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.0 — 2026-12-01
+
+- Redesigned UI following macOS Human Interface Guidelines with native segmented tabs, real app icon, and metric summary cards.
+- Added interactive track resolution sheet: click any unresolved track to pick from multi-storefront online candidates, manually edit metadata, or keep as-is and ignore.
+- Added batch "keep as-is and ignore" selection and persistent manual resolution history with one-click re-edit or restore to scan.
+- Added multi-storefront iTunes lookup (`jp`/`cn`/`hk`/`us`) with exponential backoff retry on HTTP 429/transient errors.
+- Fixed secondary title-search scoring, `albumArtist` grouping/preservation, CJK title correction rules, and sort-field preservation in backups.
+
 ## 1.3.0 — 2026-11-13
 
 - Added perceptual album-artwork comparison as an additional matching signal.

@@ -7,6 +7,10 @@ struct TrackSnapshot: Codable, Identifiable, Hashable {
     let artist: String
     let albumArtist: String
     let album: String
+    let sortName: String?
+    let sortAlbum: String?
+    let sortArtist: String?
+    let sortAlbumArtist: String?
     let genre: String
     let discNumber: Int
     let discCount: Int
@@ -80,13 +84,75 @@ struct BackupEntry: Codable {
 struct AppState: Codable {
     var lastSuccessfulRun: Date?
     var pendingPersistentIDs: [String]
+    var ignoredPersistentIDs: [String]
     var lastBackupPath: String?
+
+    init(
+        lastSuccessfulRun: Date?,
+        pendingPersistentIDs: [String],
+        ignoredPersistentIDs: [String] = [],
+        lastBackupPath: String?
+    ) {
+        self.lastSuccessfulRun = lastSuccessfulRun
+        self.pendingPersistentIDs = pendingPersistentIDs
+        self.ignoredPersistentIDs = ignoredPersistentIDs
+        self.lastBackupPath = lastBackupPath
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case lastSuccessfulRun
+        case pendingPersistentIDs
+        case ignoredPersistentIDs
+        case lastBackupPath
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        lastSuccessfulRun = try container.decodeIfPresent(Date.self, forKey: .lastSuccessfulRun)
+        pendingPersistentIDs = try container.decodeIfPresent([String].self, forKey: .pendingPersistentIDs) ?? []
+        ignoredPersistentIDs = try container.decodeIfPresent([String].self, forKey: .ignoredPersistentIDs) ?? []
+        lastBackupPath = try container.decodeIfPresent(String.self, forKey: .lastBackupPath)
+    }
 
     static let empty = AppState(
         lastSuccessfulRun: nil,
         pendingPersistentIDs: [],
+        ignoredPersistentIDs: [],
         lastBackupPath: nil
     )
+}
+
+struct ManualResolutionRecord: Codable, Identifiable, Hashable {
+    let id: UUID
+    let persistentID: String
+    let date: Date
+    let action: String
+    let oldTitle: String
+    let newTitle: String
+    let oldAlbum: String
+    let newAlbum: String
+    let oldArtist: String
+    let newArtist: String
+    let oldAlbumArtist: String
+    let newAlbumArtist: String
+    let oldSortName: String
+    let oldSortAlbum: String
+    let oldSortArtist: String
+    let oldSortAlbumArtist: String
+    let duration: Double
+    let trackNumber: Int
+    let discNumber: Int
+}
+
+struct CandidateOption: Identifiable, Hashable {
+    let id: String
+    let trackName: String
+    let collectionName: String
+    let artistName: String
+    let trackNumber: Int?
+    let durationSeconds: Double?
+    let storefrontLabel: String
+    let artworkUrl: String?
 }
 
 struct RunBackup: Codable {
@@ -193,6 +259,26 @@ func containsHan(_ value: String) -> Bool {
     }
 }
 
+func likelyChineseMetadata(_ track: TrackSnapshot) -> Bool {
+    let chineseGenres: Set<String> = [
+        "Mandopop",
+        "Cantopop/HK-Pop",
+        "C-Pop",
+        "Chinese",
+        "Chinese Pop",
+        "Chinese Rock",
+        "华语流行",
+        "華語流行",
+        "粤语流行"
+    ]
+    if chineseGenres.contains(track.genre) {
+        return true
+    }
+    let hasKana = containsKana(track.name) || containsKana(track.album) || containsKana(track.artist)
+    let hasHan = containsHan(track.name) || containsHan(track.album) || containsHan(track.artist)
+    return hasHan && !hasKana && !["J-Pop", "Kayokyoku", "Anime", "Video Game", "TV Soundtrack"].contains(track.genre)
+}
+
 func likelyNeedsJapaneseMetadata(_ track: TrackSnapshot) -> Bool {
     let japaneseGenres = [
         "J-Pop",
@@ -208,7 +294,7 @@ func likelyNeedsJapaneseMetadata(_ track: TrackSnapshot) -> Bool {
         return true
     }
     if containsHan(track.name) || containsHan(track.album) {
-        return !["Mandopop", "Cantopop/HK-Pop"].contains(track.genre)
+        return !likelyChineseMetadata(track)
     }
     return false
 }

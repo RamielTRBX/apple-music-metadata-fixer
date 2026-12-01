@@ -27,4 +27,11 @@ cp "$ROOT_DIR/Sources/AppleMusicMetadataFixer/Resources/"*.json "$RESOURCES/"
 cp "$ROOT_DIR/Sources/AppleMusicMetadataFixer/Resources/"*.icns "$RESOURCES/"
 
 codesign --force --deep --sign - "$APP_DIR" >/dev/null
-echo "$APP_DIR"
+if [[ "${INSTALL_TO_APPLICATIONS:-0}" == "1" && -w "/Applications" ]]; then
+  pkill -x "AppleMusicMetadataFixer" 2>/dev/null || true
+  rm -rf "/Applications/Apple Music 音乐信息订正.app"
+  ditto "$APP_DIR" "/Applications/Apple Music 音乐信息订正.app"
+  echo "Built & Installed: /Applications/Apple Music 音乐信息订正.app"
+else
+  echo "$APP_DIR"
+fi

@@ -81,6 +81,16 @@ function run(argv) {
         writeText(artworkHexPath, String(raw));
       }
     } catch {}
+    let sortName = "";
+    let sortAlbum = "";
+    let sortArtist = "";
+    let sortAlbumArtist = "";
+    try {
+      sortName = String(tracks[index].sortName() || "");
+      sortAlbum = String(tracks[index].sortAlbum() || "");
+      sortArtist = String(tracks[index].sortArtist() || "");
+      sortAlbumArtist = String(tracks[index].sortAlbumArtist() || "");
+    } catch {}
     rows.push({
       persistentID,
       databaseID: Number(databaseIDs[index]),
@@ -88,6 +98,10 @@ function run(argv) {
       artist: String(artists[index] || ""),
       albumArtist: String(albumArtists[index] || ""),
       album: String(albums[index] || ""),
+      sortName,
+      sortAlbum,
+      sortArtist,
+      sortAlbumArtist,
       genre: String(genres[index] || ""),
       discNumber: Number(discNumbers[index] || 1),
       discCount: Number(discCounts[index] || 1),
