@@ -1,6 +1,7 @@
 import Foundation
 
 actor ITunesClient {
+    private static let userAgent = "AppleMusicMetadataFixer/1.5"
     private var cache: [String: [OnlineTrack]] = [:]
     private var artworkCache: [String: UInt64?] = [:]
 
@@ -10,7 +11,13 @@ actor ITunesClient {
         country: String = "jp",
         lang: String = "ja_jp"
     ) async throws -> [OnlineTrack] {
-        let term = "\(artist) \(album)"
+        try Task.checkCancellation()
+        let term = [artist, album]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !term.isEmpty else { return [] }
+
         let key = "\(country)|\(lang)|\(normalized(term))"
         if let cached = cache[key] {
             return cached
@@ -26,13 +33,11 @@ actor ITunesClient {
         ]
         var request = URLRequest(url: components.url!)
         request.timeoutInterval = 20
-        request.setValue(
-            "AppleMusicMetadataFixer/1.4",
-            forHTTPHeaderField: "User-Agent"
-        )
+        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
 
         var lastError: Error = AppError.message("在线曲库查询失败。")
         for attempt in 0..<3 {
+            try Task.checkCancellation()
             do {
                 let (data, response) = try await URLSession.shared.data(for: request)
                 guard let http = response as? HTTPURLResponse else {
@@ -55,13 +60,15 @@ actor ITunesClient {
 
                 let payload = try JSONDecoder().decode(SearchResponse.self, from: data)
                 cache[key] = payload.results
-                try await Task.sleep(nanoseconds: 220_000_000)
+                try await Task.sleep(nanoseconds: 180_000_000)
                 return payload.results
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 lastError = error
                 if attempt < 2 {
                     let backoffMs = UInt64(500 * (1 << attempt))
-                    try? await Task.sleep(nanoseconds: backoffMs * 1_000_000)
+                    try await Task.sleep(nanoseconds: backoffMs * 1_000_000)
                     continue
                 }
             }
@@ -69,7 +76,42 @@ actor ITunesClient {
         throw lastError
     }
 
+    func lookupCollectionHeader(
+        id: Int,
+        country: String = "us",
+        lang: String = "en_us"
+    ) async -> OnlineTrack? {
+        if Task.isCancelled { return nil }
+        let key = "header|\(country)|\(lang)|\(id)"
+        if let cached = cache[key] {
+            return cached.first
+        }
+
+        var components = URLComponents(string: "https://itunes.apple.com/lookup")!
+        components.queryItems = [
+            URLQueryItem(name: "id", value: String(id)),
+            URLQueryItem(name: "country", value: country),
+            URLQueryItem(name: "lang", value: lang)
+        ]
+        var request = URLRequest(url: components.url!)
+        request.timeoutInterval = 15
+        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+
+        guard
+            let (data, response) = try? await URLSession.shared.data(for: request),
+            let http = response as? HTTPURLResponse,
+            (200..<300).contains(http.statusCode),
+            let payload = try? JSONDecoder().decode(SearchResponse.self, from: data)
+        else {
+            cache[key] = []
+            return nil
+        }
+        cache[key] = payload.results
+        return payload.results.first
+    }
+
     func artworkHash(urlString: String) async -> UInt64? {
+        if Task.isCancelled { return nil }
         if let cached = artworkCache[urlString] {
             return cached
         }
@@ -82,10 +124,7 @@ actor ITunesClient {
         }
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
-        request.setValue(
-            "AppleMusicMetadataFixer/1.1",
-            forHTTPHeaderField: "User-Agent"
-        )
+        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         guard
             let (data, response) = try? await URLSession.shared.data(for: request),
             let http = response as? HTTPURLResponse,

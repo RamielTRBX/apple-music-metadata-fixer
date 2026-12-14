@@ -1,9 +1,15 @@
 import Foundation
 
+struct MatchedItem {
+    let track: TrackSnapshot
+    let update: TrackUpdate
+    let display: DisplayChange
+    let storefrontLabel: String
+}
+
 struct MatchedGroup {
-    let changes: [TrackUpdate]
+    let items: [MatchedItem]
     let resolvedPersistentIDs: Set<String>
-    let displayChanges: [DisplayChange]
 }
 
 struct MetadataMatcher {
@@ -12,11 +18,10 @@ struct MetadataMatcher {
 
     func match(_ tracks: [TrackSnapshot]) async -> MatchedGroup {
         guard let first = tracks.first else {
-            return MatchedGroup(
-                changes: [],
-                resolvedPersistentIDs: [],
-                displayChanges: []
-            )
+            return MatchedGroup(items: [], resolvedPersistentIDs: [])
+        }
+        if Task.isCancelled {
+            return MatchedGroup(items: [], resolvedPersistentIDs: [])
         }
 
         let curatedArtist = rules.artists[first.artist] ?? first.artist
@@ -24,10 +29,18 @@ struct MetadataMatcher {
         let searchArtist = curatedArtist.isEmpty ? first.albumArtist : curatedArtist
         let searchAlbum = curatedAlbum.isEmpty ? first.album : curatedAlbum
 
+        let hasCurated = tracks.contains(where: { rules.hasRule(for: $0) })
+        let isChineseGroup = !hasCurated && tracks.contains(where: {
+            likelyChineseMetadata($0, rules: rules)
+        })
+        let needsJapaneseGroup = hasCurated || tracks.contains(where: {
+            likelyNeedsJapaneseMetadata($0, rules: rules)
+        })
+
         let storefronts: [(country: String, lang: String)]
-        if likelyChineseMetadata(first) {
+        if isChineseGroup {
             storefronts = [("cn", "zh_cn"), ("hk", "zh_hk"), ("jp", "ja_jp")]
-        } else if likelyNeedsJapaneseMetadata(first) {
+        } else if needsJapaneseGroup {
             storefronts = [("jp", "ja_jp"), ("us", "en_us")]
         } else {
             storefronts = [("jp", "ja_jp"), ("us", "en_us"), ("cn", "zh_cn")]
@@ -35,7 +48,11 @@ struct MetadataMatcher {
 
         var candidate: CandidateCollection?
         var anyNetworkSucceeded = false
+
         for store in storefronts {
+            if Task.isCancelled {
+                return MatchedGroup(items: [], resolvedPersistentIDs: [])
+            }
             do {
                 let results = try await client.search(
                     artist: searchArtist,
@@ -49,11 +66,15 @@ struct MetadataMatcher {
                     tracks: tracks,
                     artist: searchArtist,
                     album: searchAlbum,
+                    storefrontCountry: store.country,
+                    preferJapaneseTitles: needsJapaneseGroup,
                     isTitleFallback: false
                 )
                 if candidate != nil {
                     break
                 }
+            } catch is CancellationError {
+                return MatchedGroup(items: [], resolvedPersistentIDs: [])
             } catch {
                 continue
             }
@@ -61,6 +82,9 @@ struct MetadataMatcher {
 
         if candidate == nil {
             for store in storefronts.prefix(2) {
+                if Task.isCancelled {
+                    return MatchedGroup(items: [], resolvedPersistentIDs: [])
+                }
                 do {
                     let titleResults = try await client.search(
                         artist: searchArtist,
@@ -74,11 +98,15 @@ struct MetadataMatcher {
                         tracks: tracks,
                         artist: searchArtist,
                         album: searchAlbum,
+                        storefrontCountry: store.country,
+                        preferJapaneseTitles: needsJapaneseGroup,
                         isTitleFallback: true
                     )
                     if candidate != nil {
                         break
                     }
+                } catch is CancellationError {
+                    return MatchedGroup(items: [], resolvedPersistentIDs: [])
                 } catch {
                     continue
                 }
@@ -86,12 +114,13 @@ struct MetadataMatcher {
         }
 
         if !anyNetworkSucceeded {
-            return directCuratedChanges(for: tracks, error: "在线曲库查询失败。")
+            return directCuratedChanges(for: tracks)
         }
 
-        var updates: [TrackUpdate] = []
-        var displays: [DisplayChange] = []
+        var matchedItems: [MatchedItem] = []
         var resolved = Set<String>()
+        let isJapaneseWork = needsJapaneseGroup
+            || (candidate.map(collectionIsGenuineJapaneseWork) ?? false)
 
         for track in tracks {
             let mappedArtist = rules.artists[track.artist] ?? track.artist
@@ -119,88 +148,129 @@ struct MetadataMatcher {
                 albumArtist: nil,
                 sortAlbumArtist: nil
             )
+            var sourceLabel = "内置规则"
 
             if let curatedTitle, curatedTitle != track.name {
                 update.name = curatedTitle
-                update.sortName = curatedTitle
+                update.sortName = preferredSortValue(
+                    oldValue: track.name,
+                    oldSort: track.sortName,
+                    newValue: curatedTitle
+                )
             }
 
             if mappedAlbum != track.album {
                 update.album = mappedAlbum
-                update.sortAlbum = mappedAlbum
+                update.sortAlbum = preferredSortValue(
+                    oldValue: track.album,
+                    oldSort: track.sortAlbum,
+                    newValue: mappedAlbum
+                )
             }
 
             if mappedArtist != track.artist {
                 update.artist = mappedArtist
-                update.sortArtist = mappedArtist
+                update.sortArtist = preferredSortValue(
+                    oldValue: track.artist,
+                    oldSort: track.sortArtist,
+                    newValue: mappedArtist
+                )
             }
 
             if mappedAlbumArtist != track.albumArtist {
                 update.albumArtist = mappedAlbumArtist
-                update.sortAlbumArtist = mappedAlbumArtist
+                update.sortAlbumArtist = preferredSortValue(
+                    oldValue: track.albumArtist,
+                    oldSort: track.sortAlbumArtist,
+                    newValue: mappedAlbumArtist
+                )
             }
 
             if let candidate {
                 let onlineTrack = matchOnlineTrack(track, in: candidate.tracks)
                 if let onlineTrack {
                     resolved.insert(track.persistentID)
+                    sourceLabel = storefrontDisplayLabel(for: candidate.storefrontCountry)
+                    let trackIsChinese = likelyChineseMetadata(track, rules: rules)
+
                     if let title = onlineTrack.trackName,
-                       shouldUseOnlineTitle(
+                       shouldUseOnlineText(
                            current: update.name ?? track.name,
                            candidate: title,
-                           hasCuratedTitle: curatedTitle != nil
+                           hasCurated: curatedTitle != nil,
+                           storefrontCountry: candidate.storefrontCountry,
+                           isChineseTrack: trackIsChinese,
+                           isJapaneseCatalog: isJapaneseWork
                        ) {
                         update.name = title
-                        update.sortName = title
+                        update.sortName = preferredSortValue(
+                            oldValue: track.name,
+                            oldSort: track.sortName,
+                            newValue: title
+                        )
                     }
+
                     if let album = onlineTrack.collectionName,
-                       shouldUseOnlineAlbum(
+                       shouldUseOnlineText(
                            current: update.album ?? track.album,
                            candidate: album,
-                           hasCuratedAlbum: rules.albums[track.album] != nil
+                           hasCurated: rules.albums[track.album] != nil,
+                           storefrontCountry: candidate.storefrontCountry,
+                           isChineseTrack: trackIsChinese,
+                           isJapaneseCatalog: isJapaneseWork
                        ) {
                         update.album = album
-                        update.sortAlbum = album
+                        update.sortAlbum = preferredSortValue(
+                            oldValue: track.album,
+                            oldSort: track.sortAlbum,
+                            newValue: album
+                        )
                     }
                 }
             }
 
             let finalTitle = update.name ?? track.name
             let finalAlbum = update.album ?? track.album
-            if finalTitle != track.name || finalAlbum != track.album
-                || update.artist != nil || update.albumArtist != nil {
-                updates.append(update)
-                displays.append(
-                    DisplayChange(
-                        persistentID: track.persistentID,
-                        oldTitle: track.name,
-                        newTitle: finalTitle,
-                        oldAlbum: track.album,
-                        newAlbum: finalAlbum,
-                        oldArtist: track.artist,
-                        newArtist: update.artist ?? track.artist
+            let finalArtist = update.artist ?? track.artist
+            if finalTitle != track.name
+                || finalAlbum != track.album
+                || update.artist != nil
+                || update.albumArtist != nil {
+                let display = DisplayChange(
+                    persistentID: track.persistentID,
+                    oldTitle: track.name,
+                    newTitle: finalTitle,
+                    oldAlbum: track.album,
+                    newAlbum: finalAlbum,
+                    oldArtist: track.artist,
+                    newArtist: finalArtist,
+                    storefrontLabel: sourceLabel,
+                    backupEntry: BackupEntry(track: track)
+                )
+                matchedItems.append(
+                    MatchedItem(
+                        track: track,
+                        update: update,
+                        display: display,
+                        storefrontLabel: sourceLabel
                     )
                 )
             }
-            if curatedTitle != nil || mappedAlbum != track.album
+            if curatedTitle != nil
+                || mappedAlbum != track.album
                 || mappedArtist != track.artist {
                 resolved.insert(track.persistentID)
             }
         }
 
         return MatchedGroup(
-            changes: updates,
-            resolvedPersistentIDs: resolved,
-            displayChanges: displays
+            items: matchedItems,
+            resolvedPersistentIDs: resolved
         )
     }
 
-    private func directCuratedChanges(
-        for tracks: [TrackSnapshot],
-        error: String
-    ) -> MatchedGroup {
-        var changes: [TrackUpdate] = []
-        var displays: [DisplayChange] = []
+    private func directCuratedChanges(for tracks: [TrackSnapshot]) -> MatchedGroup {
+        var items: [MatchedItem] = []
         var resolved = Set<String>()
 
         for track in tracks {
@@ -218,45 +288,53 @@ struct MetadataMatcher {
                 titleAliasKey(artist: track.artist, title: track.name)
             ] ?? track.name
 
-            if title != track.name || album != track.album
+            if title != track.name
+                || album != track.album
                 || artist != track.artist
                 || albumArtist != track.albumArtist {
-                changes.append(
-                    TrackUpdate(
-                        persistentID: track.persistentID,
-                        name: title != track.name ? title : nil,
-                        sortName: title != track.name ? title : nil,
-                        album: album != track.album ? album : nil,
-                        sortAlbum: album != track.album ? album : nil,
-                        artist: artist != track.artist ? artist : nil,
-                        sortArtist: artist != track.artist ? artist : nil,
-                        albumArtist: albumArtist != track.albumArtist
-                            ? albumArtist : nil,
-                        sortAlbumArtist: albumArtist != track.albumArtist
-                            ? albumArtist : nil
-                    )
+                let update = TrackUpdate(
+                    persistentID: track.persistentID,
+                    name: title != track.name ? title : nil,
+                    sortName: title != track.name
+                        ? preferredSortValue(oldValue: track.name, oldSort: track.sortName, newValue: title)
+                        : nil,
+                    album: album != track.album ? album : nil,
+                    sortAlbum: album != track.album
+                        ? preferredSortValue(oldValue: track.album, oldSort: track.sortAlbum, newValue: album)
+                        : nil,
+                    artist: artist != track.artist ? artist : nil,
+                    sortArtist: artist != track.artist
+                        ? preferredSortValue(oldValue: track.artist, oldSort: track.sortArtist, newValue: artist)
+                        : nil,
+                    albumArtist: albumArtist != track.albumArtist ? albumArtist : nil,
+                    sortAlbumArtist: albumArtist != track.albumArtist
+                        ? preferredSortValue(oldValue: track.albumArtist, oldSort: track.sortAlbumArtist, newValue: albumArtist)
+                        : nil
                 )
-                displays.append(
-                    DisplayChange(
-                        persistentID: track.persistentID,
-                        oldTitle: track.name,
-                        newTitle: title,
-                        oldAlbum: track.album,
-                        newAlbum: album,
-                        oldArtist: track.artist,
-                        newArtist: artist
+                let display = DisplayChange(
+                    persistentID: track.persistentID,
+                    oldTitle: track.name,
+                    newTitle: title,
+                    oldAlbum: track.album,
+                    newAlbum: album,
+                    oldArtist: track.artist,
+                    newArtist: artist,
+                    storefrontLabel: "内置规则",
+                    backupEntry: BackupEntry(track: track)
+                )
+                items.append(
+                    MatchedItem(
+                        track: track,
+                        update: update,
+                        display: display,
+                        storefrontLabel: "内置规则"
                     )
                 )
                 resolved.insert(track.persistentID)
             }
         }
 
-        _ = error
-        return MatchedGroup(
-            changes: changes,
-            resolvedPersistentIDs: resolved,
-            displayChanges: displays
-        )
+        return MatchedGroup(items: items, resolvedPersistentIDs: resolved)
     }
 }
 
@@ -266,14 +344,65 @@ private struct CandidateCollection {
     let tracks: [OnlineTrack]
     let score: Double
     let coverSimilarity: Double?
+    let storefrontCountry: String
+    let hasIdentitySignal: Bool
+    let allTightPositionsMatch: Bool
 }
 
 private extension MetadataMatcher {
+    func preferredSortValue(
+        oldValue: String,
+        oldSort: String?,
+        newValue: String
+    ) -> String {
+        let trimmedSort = (oldSort ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSort.isEmpty,
+           trimmedSort != oldValue,
+           containsKana(trimmedSort),
+           !containsHan(trimmedSort),
+           containsHan(oldValue),
+           containsHan(newValue) {
+            return trimmedSort
+        }
+        return newValue
+    }
+
+    func containsHiraganaOrHan(_ value: String) -> Bool {
+        if containsHan(value) { return true }
+        return value.unicodeScalars.contains { scalar in
+            (0x3040...0x309F).contains(scalar.value)
+        }
+    }
+
+    /// Distinguishes genuine Japanese catalog works from Western releases whose
+    /// titles were merely transliterated into pure Katakana in the JP storefront.
+    func collectionIsGenuineJapaneseWork(_ collection: CandidateCollection) -> Bool {
+        if containsHiraganaOrHan(collection.name) {
+            return true
+        }
+        for item in collection.tracks {
+            if let genre = item.primaryGenreName,
+               isExplicitJapaneseGenre(genre)
+                || ["アニメ", "歌謡曲", "演歌", "J-Pop"].contains(where: {
+                    genre.localizedCaseInsensitiveContains($0)
+                }) {
+                return true
+            }
+            if containsHiraganaOrHan(item.artistName ?? "")
+                || containsHiraganaOrHan(item.trackName ?? "") {
+                return true
+            }
+        }
+        return false
+    }
+
     func bestCandidate(
         from results: [OnlineTrack],
         tracks: [TrackSnapshot],
         artist: String,
         album: String,
+        storefrontCountry: String,
+        preferJapaneseTitles: Bool,
         isTitleFallback: Bool = false
     ) async -> CandidateCollection? {
         let grouped = Dictionary(
@@ -283,72 +412,149 @@ private extension MetadataMatcher {
             by: { $0.collectionId! }
         )
 
+        let normSearchAlbum = normalized(album)
+        let normSearchArtist = normalized(artist)
+
         let ranked = grouped.compactMap { id, items -> CandidateCollection? in
             guard let name = items.first?.collectionName else { return nil }
             let candidateArtist = items.first?.artistName ?? ""
-            var score = 0.0
-            let albumMatch = !album.isEmpty && normalized(name) == normalized(album)
             let mappedCandidateArtist = rules.artists[candidateArtist] ?? candidateArtist
-            let artistMatch = normalized(mappedCandidateArtist) == normalized(artist)
+            let normCandidateAlbum = normalized(name)
+            let normCandidateArtist = normalized(mappedCandidateArtist)
+
+            var score = 0.0
+            let albumMatch = !normSearchAlbum.isEmpty && normCandidateAlbum == normSearchAlbum
+            let artistMatch = !normSearchArtist.isEmpty && normCandidateArtist == normSearchArtist
+            let albumContained = !albumMatch
+                && normSearchAlbum.count >= 2
+                && normCandidateAlbum.count >= 2
+                && (normCandidateAlbum.contains(normSearchAlbum)
+                    || normSearchAlbum.contains(normCandidateAlbum))
+            let artistContained = !artistMatch
+                && normSearchArtist.count >= 2
+                && normCandidateArtist.count >= 2
+                && (normCandidateArtist.contains(normSearchArtist)
+                    || normSearchArtist.contains(normCandidateArtist))
+
             if albumMatch { score += 75 }
             if artistMatch { score += 45 }
-            if !albumMatch, !album.isEmpty,
-               normalized(name).contains(normalized(album))
-                    || normalized(album).contains(normalized(name)) {
-                score += 30
-            }
-            if !artistMatch,
-               normalized(mappedCandidateArtist).contains(normalized(artist))
-                    || normalized(artist).contains(normalized(mappedCandidateArtist)) {
-                score += 18
-            }
-            if containsJapanese(name) && !containsJapanese(album) {
+            if albumContained { score += 30 }
+            if artistContained { score += 18 }
+
+            if (preferJapaneseTitles || storefrontCountry == "jp")
+                && containsHiraganaOrHan(name) && !containsJapanese(album) {
                 score += 12
             }
 
-            if isTitleFallback {
-                let exactTitleMatches = tracks.filter { local in
-                    items.contains { online in
-                        normalized(online.trackName ?? "") == normalized(local.name)
-                            && self.durationMatches(local, online)
-                    }
-                }.count
-                if exactTitleMatches > 0 {
-                    score += 35 + Double(exactTitleMatches) * 10
+            let exactTitleMatches = tracks.filter { local in
+                let normLocal = normalized(local.name)
+                guard !normLocal.isEmpty else { return false }
+                return items.contains { online in
+                    normalized(online.trackName ?? "") == normLocal
+                        && self.durationMatches(local, online)
                 }
+            }.count
+
+            if isTitleFallback && exactTitleMatches > 0 {
+                score += 35 + min(Double(exactTitleMatches) * 10.0, 35.0)
             }
 
             let positions = Set(items.map { "\($0.discNumber ?? 1)-\($0.trackNumber ?? 0)" })
-            let localPositions = tracks.map {
-                "\($0.discNumber)-\($0.trackNumber)"
-            }
-            if localPositions.allSatisfy({ positions.contains($0) }) {
+            let localPositions = tracks.map { "\($0.discNumber)-\($0.trackNumber)" }
+            let allPositionsPresent = tracks.allSatisfy { $0.trackNumber > 0 }
+                && localPositions.allSatisfy { positions.contains($0) }
+            if allPositionsPresent {
                 score += 22
             }
 
-            var durationMatches = 0
+            var tightMatches = 0
+            var looseMatches = 0
             for track in tracks {
                 guard let online = matchOnlineTrack(track, in: items),
                       let millis = online.trackTimeMillis else { continue }
                 let difference = abs(Double(millis) / 1000.0 - track.duration)
-                if difference <= 3 { score += 8; durationMatches += 1 }
-                else if difference <= 7 { score += 3; durationMatches += 1 }
+                if difference <= 3 {
+                    tightMatches += 1
+                } else if difference <= 7 {
+                    looseMatches += 1
+                }
             }
-            if durationMatches == tracks.count { score += 10 }
+
+            let totalDurationMatches = tightMatches + looseMatches
+            guard totalDurationMatches > 0 else { return nil }
+            if tracks.count >= 3 && Double(totalDurationMatches) / Double(tracks.count) < 0.5 {
+                return nil
+            }
+
+            let weightedRatio = (Double(tightMatches) + Double(looseMatches) * 0.45)
+                / Double(max(tracks.count, 1))
+            score += weightedRatio * 24.0
+            if totalDurationMatches == tracks.count {
+                score += 8.0
+            }
+
+            let hasIdentitySignal = albumMatch
+                || artistMatch
+                || albumContained
+                || artistContained
+                || exactTitleMatches > 0
+            let allTightPositionsMatch = tracks.count >= 4
+                && allPositionsPresent
+                && tightMatches == tracks.count
 
             return CandidateCollection(
                 id: id,
                 name: name,
                 tracks: items,
                 score: score,
-                coverSimilarity: nil
+                coverSimilarity: nil,
+                storefrontCountry: storefrontCountry,
+                hasIdentitySignal: hasIdentitySignal,
+                allTightPositionsMatch: allTightPositionsMatch
             )
         }
 
         let localCoverHash = tracks.compactMap(\.artworkHash).first
         var rescored: [CandidateCollection] = []
-        for candidate in ranked.sorted(by: { $0.score > $1.score }).prefix(6) {
+
+        for (rankIndex, candidate) in ranked.sorted(by: { $0.score > $1.score }).prefix(6).enumerated() {
+            if Task.isCancelled { return nil }
             var score = candidate.score
+            var hasIdentity = candidate.hasIdentitySignal
+
+            // Cross-script identity verification: when local tags are in Romaji/English
+            // (e.g. "Yorushika - Creation - EP") and JP storefront returned Japanese script
+            // ("ヨルシカ - 創作 - EP"), verify against Apple's English collection header.
+            if !hasIdentity && storefrontCountry == "jp" && rankIndex < 3
+                && !containsJapanese(artist) {
+                if let enHeader = await client.lookupCollectionHeader(
+                    id: candidate.id,
+                    country: "us",
+                    lang: "en_us"
+                ) {
+                    let normEnArtist = normalized(enHeader.artistName ?? "")
+                    let normEnAlbum = normalized(enHeader.collectionName ?? "")
+                    if !normSearchArtist.isEmpty && normEnArtist == normSearchArtist {
+                        score += 45
+                        hasIdentity = true
+                    } else if normSearchArtist.count >= 2 && normEnArtist.count >= 2
+                        && (normEnArtist.contains(normSearchArtist)
+                            || normSearchArtist.contains(normEnArtist)) {
+                        score += 18
+                        hasIdentity = true
+                    }
+                    if !normSearchAlbum.isEmpty && normEnAlbum == normSearchAlbum {
+                        score += 75
+                        hasIdentity = true
+                    } else if normSearchAlbum.count >= 2 && normEnAlbum.count >= 2
+                        && (normEnAlbum.contains(normSearchAlbum)
+                            || normSearchAlbum.contains(normEnAlbum)) {
+                        score += 30
+                        hasIdentity = true
+                    }
+                }
+            }
+
             var coverSimilarity: Double?
             if let localCoverHash,
                let artworkURL = candidate.tracks.first?.artworkUrl100,
@@ -363,21 +569,31 @@ private extension MetadataMatcher {
                 } else if similarity >= 0.55 {
                     score += 10
                 } else if similarity < 0.42 {
-                    // A clearly different cover is strong evidence that this is
-                    // another album containing a similar recording.
                     score -= 35
                 }
             }
+
+            let strongCoverAnchor = (coverSimilarity ?? 0) >= 0.72
+            guard hasIdentity
+                || strongCoverAnchor
+                || candidate.allTightPositionsMatch else {
+                continue
+            }
+
             rescored.append(
                 CandidateCollection(
                     id: candidate.id,
                     name: candidate.name,
                     tracks: candidate.tracks,
                     score: score,
-                    coverSimilarity: coverSimilarity
+                    coverSimilarity: coverSimilarity,
+                    storefrontCountry: candidate.storefrontCountry,
+                    hasIdentitySignal: hasIdentity,
+                    allTightPositionsMatch: candidate.allTightPositionsMatch
                 )
             )
         }
+
         guard let best = rescored.sorted(by: { $0.score > $1.score }).first else {
             return nil
         }
@@ -391,18 +607,22 @@ private extension MetadataMatcher {
         _ local: TrackSnapshot,
         in candidates: [OnlineTrack]
     ) -> OnlineTrack? {
-        let exactPosition = candidates.filter {
-            ($0.discNumber ?? 1) == local.discNumber
-                && ($0.trackNumber ?? 0) == local.trackNumber
-        }
-        if !exactPosition.isEmpty {
-            return exactPosition.first(where: {
-                durationMatches(local, $0)
-            })
+        if local.trackNumber > 0 {
+            let exactPosition = candidates.filter {
+                ($0.discNumber ?? 1) == local.discNumber
+                    && ($0.trackNumber ?? 0) == local.trackNumber
+            }
+            if !exactPosition.isEmpty {
+                return exactPosition.first(where: {
+                    durationMatches(local, $0)
+                })
+            }
         }
 
+        let normLocal = normalized(local.name)
+        guard !normLocal.isEmpty else { return nil }
         let titleMatches = candidates.filter {
-            normalized($0.trackName ?? "") == normalized(local.name)
+            normalized($0.trackName ?? "") == normLocal
         }
         if let titleMatch = titleMatches.first(where: {
             durationMatches(local, $0)
@@ -423,48 +643,48 @@ private extension MetadataMatcher {
         return abs(Double(millis) / 1000.0 - local.duration)
     }
 
-    func shouldUseOnlineTitle(
+    func shouldUseOnlineText(
         current: String,
         candidate: String,
-        hasCuratedTitle: Bool
+        hasCurated: Bool,
+        storefrontCountry: String,
+        isChineseTrack: Bool,
+        isJapaneseCatalog: Bool
     ) -> Bool {
         guard current != candidate else { return false }
         if normalized(current) == normalized(candidate) { return false }
-        if hasCuratedTitle { return false }
-        // Lyrics do not determine title language. If the current official
-        // title is already Japanese or Chinese, never replace it with an
-        // English alternative from another catalog edition.
-        if containsJapanese(current) && !containsJapanese(candidate) {
-            return false
-        }
-        if !containsJapanese(current) && !containsJapanese(candidate) {
-            return true
-        }
-        if containsJapanese(candidate) && !containsJapanese(current) {
-            return true
-        }
-        // Both contain CJK characters: allow updating when official Japanese
-        // kana replaces a Chinese-only translation or differs materially.
-        return containsKana(candidate) && !containsKana(current)
-    }
+        if hasCurated { return false }
 
-    func shouldUseOnlineAlbum(
-        current: String,
-        candidate: String,
-        hasCuratedAlbum: Bool
-    ) -> Bool {
-        guard current != candidate else { return false }
-        if normalized(current) == normalized(candidate) { return false }
-        if hasCuratedAlbum { return false }
+        // Never replace existing Japanese or Chinese titles with pure Latin/English.
         if containsJapanese(current) && !containsJapanese(candidate) {
             return false
         }
+
+        // Neither has CJK: allow official English/international corrections.
         if !containsJapanese(current) && !containsJapanese(candidate) {
             return true
         }
-        if containsJapanese(candidate) && !containsJapanese(current) {
+
+        // Current is pure Latin, candidate has CJK:
+        // Only apply CJK replacement if this is genuinely a Japanese or Chinese work
+        // (prevents Western English tracks from turning into Katakana or Chinese).
+        if !containsJapanese(current) && containsJapanese(candidate) {
+            return isJapaneseCatalog || isChineseTrack
+        }
+
+        // Both current and candidate contain CJK (Kana and/or Han):
+        if containsKana(candidate) && !containsKana(current) {
+            return !isChineseTrack
+        }
+        if containsKana(current) && !containsKana(candidate) {
+            return storefrontCountry == "jp"
+        }
+        if storefrontCountry == "jp" && !isChineseTrack {
             return true
         }
-        return containsKana(candidate) && !containsKana(current)
+        if (storefrontCountry == "cn" || storefrontCountry == "hk") && isChineseTrack {
+            return true
+        }
+        return false
     }
 }

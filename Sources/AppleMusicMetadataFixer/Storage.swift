@@ -21,6 +21,24 @@ final class AppStorage {
             at: backupsURL,
             withIntermediateDirectories: true
         )
+        cleanStaleTemporaryFiles()
+    }
+
+    private func cleanStaleTemporaryFiles() {
+        let tmp = rootURL.appendingPathComponent("tmp", isDirectory: true)
+        guard let items = try? fileManager.contentsOfDirectory(
+            at: tmp,
+            includingPropertiesForKeys: [.contentModificationDateKey]
+        ) else {
+            return
+        }
+        let cutoff = Date().addingTimeInterval(-3600)
+        for item in items {
+            let modified = (try? item.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            if let modified, modified < cutoff {
+                try? fileManager.removeItem(at: item)
+            }
+        }
     }
 
     var stateURL: URL {

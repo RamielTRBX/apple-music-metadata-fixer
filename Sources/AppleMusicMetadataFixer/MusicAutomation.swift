@@ -8,26 +8,147 @@ struct MusicAutomation {
     }
 
     func readTracks(
+        scope: ScanScope,
         since: Date,
         pendingPersistentIDs: [String]
     ) async throws -> [TrackSnapshot] {
         let artworkDirectory = try storage.makeTemporaryDirectory(prefix: "artwork")
         defer { try? FileManager.default.removeItem(at: artworkDirectory) }
+
+        let request: ReadRequest
+        switch scope {
+        case .incremental:
+            request = ReadRequest(
+                mode: .incremental,
+                since: since.timeIntervalSince1970 * 1000,
+                pendingPersistentIDs: pendingPersistentIDs,
+                targetPersistentIDs: [],
+                targetFilePaths: [],
+                artworkDirectory: artworkDirectory.path,
+                includeArtwork: true
+            )
+        case .fullLibrary:
+            request = ReadRequest(
+                mode: .fullLibrary,
+                since: 0,
+                pendingPersistentIDs: [],
+                targetPersistentIDs: [],
+                targetFilePaths: [],
+                artworkDirectory: artworkDirectory.path,
+                includeArtwork: true
+            )
+        case .musicSelection:
+            request = ReadRequest(
+                mode: .selection,
+                since: 0,
+                pendingPersistentIDs: [],
+                targetPersistentIDs: [],
+                targetFilePaths: [],
+                artworkDirectory: artworkDirectory.path,
+                includeArtwork: true
+            )
+        case .selectedAlbums(let persistentIDs, _):
+            request = ReadRequest(
+                mode: .persistentIDs,
+                since: 0,
+                pendingPersistentIDs: [],
+                targetPersistentIDs: persistentIDs,
+                targetFilePaths: [],
+                artworkDirectory: artworkDirectory.path,
+                includeArtwork: true
+            )
+        case .droppedFiles(let paths):
+            request = ReadRequest(
+                mode: .filePaths,
+                since: 0,
+                pendingPersistentIDs: [],
+                targetPersistentIDs: [],
+                targetFilePaths: paths,
+                artworkDirectory: artworkDirectory.path,
+                includeArtwork: true
+            )
+        }
+
+        let data = try await executeScript(
+            resource: "music_read",
+            request: request
+        )
+        let decoded = try JSONDecoder().decode([TrackSnapshot].self, from: data)
+        var hashMemo: [String: UInt64?] = [:]
+        return decoded.map { raw in
+            var track = raw
+            if let path = track.artworkHexPath {
+                if let cached = hashMemo[path] {
+                    track.artworkHash = cached
+                } else {
+                    let computed = ArtworkHasher.hash(hexDescriptor: path)
+                    hashMemo[path] = computed
+                    track.artworkHash = computed
+                }
+            }
+            return track
+        }
+    }
+
+    func listAlbums() async throws -> [LibraryAlbumSummary] {
         let request = ReadRequest(
-            since: since.timeIntervalSince1970 * 1000,
-            pendingPersistentIDs: pendingPersistentIDs,
-            artworkDirectory: artworkDirectory.path
+            mode: .listCatalog,
+            since: 0,
+            pendingPersistentIDs: [],
+            targetPersistentIDs: [],
+            targetFilePaths: [],
+            artworkDirectory: "",
+            includeArtwork: false
         )
         let data = try await executeScript(
             resource: "music_read",
             request: request
         )
-        return try JSONDecoder().decode([TrackSnapshot].self, from: data).map {
-            var track = $0
-            if let path = track.artworkHexPath {
-                track.artworkHash = ArtworkHasher.hash(hexDescriptor: path)
+        let tracks = try JSONDecoder()
+            .decode([TrackSnapshot].self, from: data)
+            .filter { !$0.isPlaceholder }
+
+        let grouped = Dictionary(grouping: tracks) { track -> String in
+            let groupArtist = track.albumArtist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? track.artist
+                : track.albumArtist
+            let normArtist = normalized(groupArtist)
+            let normAlbum = normalized(track.album)
+            if normAlbum.isEmpty && normArtist.isEmpty {
+                return "single:\(track.persistentID)"
             }
-            return track
+            return "\(normArtist)|\(normAlbum)"
+        }
+
+        return grouped.compactMap { key, items -> LibraryAlbumSummary? in
+            guard let first = items.first else { return nil }
+            let ordered = items.sorted {
+                if $0.discNumber != $1.discNumber {
+                    return $0.discNumber < $1.discNumber
+                }
+                if $0.trackNumber != $1.trackNumber {
+                    return $0.trackNumber < $1.trackNumber
+                }
+                return $0.name < $1.name
+            }
+            let representativeArtist = first.albumArtist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? first.artist
+                : first.albumArtist
+            let latestAdded = items.map(\.dateAdded).max() ?? 0
+            return LibraryAlbumSummary(
+                id: key,
+                album: first.album,
+                artist: representativeArtist,
+                trackPersistentIDs: ordered.map(\.persistentID),
+                trackNames: ordered.map(\.name),
+                latestDateAdded: latestAdded
+            )
+        }
+        .sorted { lhs, rhs in
+            if lhs.latestDateAdded != rhs.latestDateAdded {
+                return lhs.latestDateAdded > rhs.latestDateAdded
+            }
+            return lhs.displayAlbum.localizedStandardCompare(rhs.displayAlbum) == .orderedAscending
         }
     }
 

@@ -40,13 +40,106 @@ struct TrackSnapshot: Codable, Identifiable, Hashable {
     }
 }
 
-struct ReadRequest: Codable {
-    let since: Double
-    let pendingPersistentIDs: [String]
-    let artworkDirectory: String
+enum ScanScope: Equatable {
+    case incremental
+    case fullLibrary(includeIgnored: Bool)
+    case musicSelection
+    case selectedAlbums(persistentIDs: [String], label: String)
+    case droppedFiles(paths: [String])
+
+    var metricTitle: String {
+        switch self {
+        case .incremental:
+            return "新增扫描"
+        case .fullLibrary:
+            return "全库扫描"
+        case .musicSelection:
+            return "选中扫描"
+        case .selectedAlbums:
+            return "选定专辑"
+        case .droppedFiles:
+            return "拖入扫描"
+        }
+    }
+
+    var advancesCheckpoint: Bool {
+        switch self {
+        case .incremental, .fullLibrary:
+            return true
+        case .musicSelection, .selectedAlbums, .droppedFiles:
+            return false
+        }
+    }
+
+    var respectsIgnoredList: Bool {
+        switch self {
+        case .incremental:
+            return true
+        case .fullLibrary(let includeIgnored):
+            return !includeIgnored
+        case .musicSelection, .selectedAlbums, .droppedFiles:
+            return false
+        }
+    }
 }
 
-struct TrackUpdate: Codable, Identifiable {
+enum ReadMode: String, Codable {
+    case incremental
+    case fullLibrary
+    case selection
+    case persistentIDs
+    case filePaths
+    case listCatalog
+}
+
+struct ReadRequest: Codable {
+    let mode: ReadMode
+    let since: Double
+    let pendingPersistentIDs: [String]
+    let targetPersistentIDs: [String]
+    let targetFilePaths: [String]
+    let artworkDirectory: String
+    let includeArtwork: Bool
+}
+
+struct LibraryAlbumSummary: Identifiable, Hashable {
+    let id: String
+    let album: String
+    let artist: String
+    let trackPersistentIDs: [String]
+    let trackNames: [String]
+    let latestDateAdded: Double
+
+    var displayAlbum: String {
+        let trimmed = album.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "未知专辑" : trimmed
+    }
+
+    var displayArtist: String {
+        let trimmed = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "未知艺人" : trimmed
+    }
+
+    var trackCount: Int { trackPersistentIDs.count }
+
+    func matchesSearch(_ query: String) -> Bool {
+        let clean = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return true }
+        let normQuery = normalized(clean)
+        if !normQuery.isEmpty {
+            if normalized(album).contains(normQuery)
+                || normalized(artist).contains(normQuery)
+                || trackNames.contains(where: { normalized($0).contains(normQuery) }) {
+                return true
+            }
+        }
+        return album.localizedCaseInsensitiveContains(clean)
+            || artist.localizedCaseInsensitiveContains(clean)
+            || trackNames.contains(where: { $0.localizedCaseInsensitiveContains(clean) })
+    }
+}
+
+struct TrackUpdate: Codable, Identifiable, Hashable {
     var persistentID: String
     var name: String?
     var sortName: String?
@@ -69,7 +162,7 @@ struct ApplyResult: Codable {
     let missing: [String]
 }
 
-struct BackupEntry: Codable {
+struct BackupEntry: Codable, Hashable {
     let persistentID: String
     let name: String
     let album: String
@@ -79,6 +172,54 @@ struct BackupEntry: Codable {
     let sortAlbum: String
     let sortArtist: String
     let sortAlbumArtist: String
+
+    init(
+        persistentID: String,
+        name: String,
+        album: String,
+        artist: String,
+        albumArtist: String,
+        sortName: String,
+        sortAlbum: String,
+        sortArtist: String,
+        sortAlbumArtist: String
+    ) {
+        self.persistentID = persistentID
+        self.name = name
+        self.album = album
+        self.artist = artist
+        self.albumArtist = albumArtist
+        self.sortName = sortName
+        self.sortAlbum = sortAlbum
+        self.sortArtist = sortArtist
+        self.sortAlbumArtist = sortAlbumArtist
+    }
+
+    init(track: TrackSnapshot) {
+        self.persistentID = track.persistentID
+        self.name = track.name
+        self.album = track.album
+        self.artist = track.artist
+        self.albumArtist = track.albumArtist
+        self.sortName = track.sortName ?? ""
+        self.sortAlbum = track.sortAlbum ?? ""
+        self.sortArtist = track.sortArtist ?? ""
+        self.sortAlbumArtist = track.sortAlbumArtist ?? ""
+    }
+
+    var revertUpdate: TrackUpdate {
+        TrackUpdate(
+            persistentID: persistentID,
+            name: name,
+            sortName: sortName,
+            album: album,
+            sortAlbum: sortAlbum,
+            artist: artist,
+            sortArtist: sortArtist,
+            albumArtist: albumArtist,
+            sortAlbumArtist: sortAlbumArtist
+        )
+    }
 }
 
 struct AppState: Codable {
@@ -86,17 +227,20 @@ struct AppState: Codable {
     var pendingPersistentIDs: [String]
     var ignoredPersistentIDs: [String]
     var lastBackupPath: String?
+    var requireConfirmation: Bool
 
     init(
         lastSuccessfulRun: Date?,
         pendingPersistentIDs: [String],
         ignoredPersistentIDs: [String] = [],
-        lastBackupPath: String?
+        lastBackupPath: String?,
+        requireConfirmation: Bool = true
     ) {
         self.lastSuccessfulRun = lastSuccessfulRun
         self.pendingPersistentIDs = pendingPersistentIDs
         self.ignoredPersistentIDs = ignoredPersistentIDs
         self.lastBackupPath = lastBackupPath
+        self.requireConfirmation = requireConfirmation
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -104,6 +248,7 @@ struct AppState: Codable {
         case pendingPersistentIDs
         case ignoredPersistentIDs
         case lastBackupPath
+        case requireConfirmation
     }
 
     init(from decoder: Decoder) throws {
@@ -112,13 +257,15 @@ struct AppState: Codable {
         pendingPersistentIDs = try container.decodeIfPresent([String].self, forKey: .pendingPersistentIDs) ?? []
         ignoredPersistentIDs = try container.decodeIfPresent([String].self, forKey: .ignoredPersistentIDs) ?? []
         lastBackupPath = try container.decodeIfPresent(String.self, forKey: .lastBackupPath)
+        requireConfirmation = try container.decodeIfPresent(Bool.self, forKey: .requireConfirmation) ?? true
     }
 
     static let empty = AppState(
         lastSuccessfulRun: nil,
         pendingPersistentIDs: [],
         ignoredPersistentIDs: [],
-        lastBackupPath: nil
+        lastBackupPath: nil,
+        requireConfirmation: true
     )
 }
 
@@ -142,6 +289,27 @@ struct ManualResolutionRecord: Codable, Identifiable, Hashable {
     let duration: Double
     let trackNumber: Int
     let discNumber: Int
+
+    var hasMetadataChange: Bool {
+        oldTitle != newTitle
+            || oldAlbum != newAlbum
+            || oldArtist != newArtist
+            || oldAlbumArtist != newAlbumArtist
+    }
+
+    var backupEntry: BackupEntry {
+        BackupEntry(
+            persistentID: persistentID,
+            name: oldTitle,
+            album: oldAlbum,
+            artist: oldArtist,
+            albumArtist: oldAlbumArtist,
+            sortName: oldSortName,
+            sortAlbum: oldSortAlbum,
+            sortArtist: oldSortArtist,
+            sortAlbumArtist: oldSortAlbumArtist
+        )
+    }
 }
 
 struct CandidateOption: Identifiable, Hashable {
@@ -167,6 +335,13 @@ struct CuratedRules: Codable {
     var titles: [String: String]
 
     static let empty = CuratedRules(artists: [:], albums: [:], titles: [:])
+
+    func hasRule(for track: TrackSnapshot) -> Bool {
+        artists[track.artist] != nil
+            || artists[track.albumArtist] != nil
+            || albums[track.album] != nil
+            || titles[titleAliasKey(artist: track.artist, title: track.name)] != nil
+    }
 }
 
 struct SearchResponse: Decodable {
@@ -185,9 +360,10 @@ struct OnlineTrack: Decodable {
     let releaseDate: String?
     let trackTimeMillis: Int?
     let artworkUrl100: String?
+    let primaryGenreName: String?
 }
 
-struct DisplayChange: Identifiable, Codable {
+struct DisplayChange: Identifiable, Codable, Hashable {
     let persistentID: String
     let oldTitle: String
     let newTitle: String
@@ -195,16 +371,20 @@ struct DisplayChange: Identifiable, Codable {
     let newAlbum: String
     let oldArtist: String
     let newArtist: String
+    var storefrontLabel: String? = nil
+    var backupEntry: BackupEntry? = nil
 
     var id: String { persistentID }
 }
 
-struct RunOutcome {
-    let checked: Int
-    let changed: Int
-    let skipped: Int
-    let changes: [DisplayChange]
-    let message: String?
+struct StagedChange: Identifiable, Hashable {
+    let track: TrackSnapshot
+    var update: TrackUpdate
+    var display: DisplayChange
+    var isSelected: Bool
+    var storefrontLabel: String
+
+    var id: String { track.persistentID }
 }
 
 enum AppError: LocalizedError {
@@ -259,44 +439,87 @@ func containsHan(_ value: String) -> Bool {
     }
 }
 
-func likelyChineseMetadata(_ track: TrackSnapshot) -> Bool {
-    let chineseGenres: Set<String> = [
-        "Mandopop",
-        "Cantopop/HK-Pop",
-        "C-Pop",
-        "Chinese",
-        "Chinese Pop",
-        "Chinese Rock",
-        "华语流行",
-        "華語流行",
-        "粤语流行"
-    ]
-    if chineseGenres.contains(track.genre) {
-        return true
-    }
-    let hasKana = containsKana(track.name) || containsKana(track.album) || containsKana(track.artist)
-    let hasHan = containsHan(track.name) || containsHan(track.album) || containsHan(track.artist)
-    return hasHan && !hasKana && !["J-Pop", "Kayokyoku", "Anime", "Video Game", "TV Soundtrack"].contains(track.genre)
+private let knownChineseGenres: Set<String> = [
+    "mandopop",
+    "cantopop/hk-pop",
+    "cantopop",
+    "c-pop",
+    "chinese",
+    "chinese pop",
+    "chinese rock",
+    "chinese hip-hop",
+    "华语流行",
+    "華語流行",
+    "粤语流行",
+    "粵語流行",
+    "国语流行",
+    "國語流行",
+    "中国摇滚"
+]
+
+private let knownJapaneseGenres: Set<String> = [
+    "j-pop",
+    "j-rock",
+    "japanese pop",
+    "japanese rock",
+    "kayokyoku",
+    "enka",
+    "anime",
+    "vocaloid",
+    "video game",
+    "tv soundtrack",
+    "j-hip-hop",
+    "j-indie",
+    "city pop"
+]
+
+func isExplicitChineseGenre(_ genre: String) -> Bool {
+    knownChineseGenres.contains(genre.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
 }
 
-func likelyNeedsJapaneseMetadata(_ track: TrackSnapshot) -> Bool {
-    let japaneseGenres = [
-        "J-Pop",
-        "Kayokyoku",
-        "Anime",
-        "Video Game",
-        "TV Soundtrack"
-    ]
-    if japaneseGenres.contains(track.genre) {
+func isExplicitJapaneseGenre(_ genre: String) -> Bool {
+    knownJapaneseGenres.contains(genre.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+}
+
+func likelyChineseMetadata(_ track: TrackSnapshot, rules: CuratedRules = .empty) -> Bool {
+    if isExplicitJapaneseGenre(track.genre) || rules.hasRule(for: track) {
+        return false
+    }
+    let hasKana = containsKana(track.name)
+        || containsKana(track.album)
+        || containsKana(track.artist)
+        || containsKana(track.albumArtist)
+    if hasKana {
+        return false
+    }
+    if isExplicitChineseGenre(track.genre) {
         return true
     }
-    if containsKana(track.name) || containsKana(track.album) {
+    let artistHasHan = containsHan(track.artist) || containsHan(track.albumArtist)
+    return artistHasHan
+}
+
+func likelyNeedsJapaneseMetadata(_ track: TrackSnapshot, rules: CuratedRules = .empty) -> Bool {
+    if isExplicitJapaneseGenre(track.genre) || rules.hasRule(for: track) {
+        return true
+    }
+    if containsKana(track.name) || containsKana(track.album) || containsKana(track.artist) {
         return true
     }
     if containsHan(track.name) || containsHan(track.album) {
-        return !likelyChineseMetadata(track)
+        return !likelyChineseMetadata(track, rules: rules)
     }
     return false
+}
+
+func storefrontDisplayLabel(for country: String) -> String {
+    switch country.lowercased() {
+    case "jp": return "日本区"
+    case "cn": return "中国区"
+    case "hk": return "香港区"
+    case "us": return "美区"
+    default: return country.uppercased()
+    }
 }
 
 func titleAliasKey(artist: String, title: String) -> String {

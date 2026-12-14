@@ -6,14 +6,19 @@ final class AppModel: ObservableObject {
     @Published var isRunning = false
     @Published var status = "准备检查新增歌曲…"
     @Published var progress = 0.0
+    @Published var activeScope: ScanScope = .incremental
+    @Published var requireConfirmation = true
     @Published var checkedCount = 0
     @Published var changedCount = 0
     @Published var skippedCount = 0
+    @Published var stagedChanges: [StagedChange] = []
     @Published var changes: [DisplayChange] = []
     @Published var unresolvedTracks: [TrackSnapshot] = []
     @Published var attentionTracks: [TrackSnapshot] = []
     @Published var likelyCorrectTracks: [TrackSnapshot] = []
     @Published var history: [ManualResolutionRecord] = []
+    @Published var libraryAlbums: [LibraryAlbumSummary] = []
+    @Published var isLoadingAlbums = false
     @Published var errorMessage: String?
     @Published var canUndo = false
 
@@ -22,22 +27,90 @@ final class AppModel: ObservableObject {
     private let client = ITunesClient()
     private let isDryRun = ProcessInfo.processInfo.arguments.contains("--dry-run")
     private var hasStarted = false
+    private var scanTask: Task<Void, Never>?
+    private var cachedRules: CuratedRules?
+
+    private static let supportedAudioExtensions: Set<String> = [
+        "m4a", "mp3", "flac", "wav", "aiff", "aif", "aac", "alac", "m4p", "caf", "ogg", "opus", "movpkg"
+    ]
 
     init() {
+        let state = storage.loadState()
+        requireConfirmation = state.requireConfirmation
         history = storage.loadHistory()
         refreshUndoAvailability()
+    }
+
+    var selectedStagedCount: Int {
+        stagedChanges.filter(\.isSelected).count
+    }
+
+    func setRequireConfirmation(_ enabled: Bool) {
+        requireConfirmation = enabled
+        var state = storage.loadState()
+        state.requireConfirmation = enabled
+        try? storage.saveState(state)
     }
 
     func startIfNeeded() async {
         guard !hasStarted else { return }
         hasStarted = true
-        await run()
+        if isDryRun {
+            await performScan(scope: .incremental)
+        } else {
+            startScan(scope: .incremental)
+        }
     }
 
-    func run() async {
+    func startScan(scope: ScanScope = .incremental) {
+        guard !isRunning else { return }
+        scanTask = Task { [weak self] in
+            await self?.performScan(scope: scope)
+        }
+    }
+
+    func cancelScan() {
+        guard isRunning else { return }
+        status = "正在停止扫描，保留已匹配结果…"
+        scanTask?.cancel()
+    }
+
+    func loadLibraryAlbums() async {
+        guard !isLoadingAlbums else { return }
+        isLoadingAlbums = true
+        defer { isLoadingAlbums = false }
+        do {
+            libraryAlbums = try await music.listAlbums()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func scanSelectedAlbums(_ albums: [LibraryAlbumSummary]) {
+        let ids = Array(Set(albums.flatMap(\.trackPersistentIDs)))
+        guard !ids.isEmpty else { return }
+        let label = albums.count == 1
+            ? "「\(albums[0].displayAlbum)」"
+            : "\(albums.count) 张选定专辑"
+        startScan(scope: .selectedAlbums(persistentIDs: ids, label: label))
+    }
+
+    func handleDroppedURLs(_ urls: [URL]) {
+        guard !isRunning else { return }
+        let paths = Self.collectAudioPaths(from: urls)
+        if paths.isEmpty {
+            startScan(scope: .musicSelection)
+        } else {
+            startScan(scope: .droppedFiles(paths: paths))
+        }
+    }
+
+    func performScan(scope: ScanScope = .incremental) async {
         guard !isRunning else { return }
         isRunning = true
+        activeScope = scope
         progress = 0
+        stagedChanges = []
         changes = []
         unresolvedTracks = []
         attentionTracks = []
@@ -47,9 +120,18 @@ final class AppModel: ObservableObject {
         changedCount = 0
         skippedCount = 0
 
+        defer {
+            isRunning = false
+            scanTask = nil
+            refreshUndoAvailability()
+        }
+
         do {
             let runStart = Date()
             var state = storage.loadState()
+            let rules = try loadRules()
+            cachedRules = rules
+
             let defaultStart = Calendar.current.date(
                 byAdding: .day,
                 value: -7,
@@ -57,25 +139,47 @@ final class AppModel: ObservableObject {
             ) ?? runStart
             let cutoff = state.lastSuccessfulRun ?? defaultStart
 
-            status = "正在读取 Apple Music 新增歌曲…"
+            status = readingStatusText(for: scope)
             let ignored = Set(state.ignoredPersistentIDs)
             let pending = state.pendingPersistentIDs.filter { !ignored.contains($0) }
-            let tracks = try await music.readTracks(
+
+            var rawTracks = try await music.readTracks(
+                scope: scope,
                 since: cutoff,
                 pendingPersistentIDs: pending
-            ).filter { !$0.isPlaceholder && !ignored.contains($0.persistentID) }
+            )
+
+            // Fallback: if dropped files did not match local fileTracks (e.g. cloud tracks
+            // dragged from Music.app), try reading Music.app's active selection.
+            if case .droppedFiles = scope, rawTracks.isEmpty {
+                let selectionFallback = (try? await music.readTracks(
+                    scope: .musicSelection,
+                    since: cutoff,
+                    pendingPersistentIDs: []
+                )) ?? []
+                if !selectionFallback.isEmpty {
+                    activeScope = .musicSelection
+                    rawTracks = selectionFallback
+                }
+            }
+
+            let tracks = rawTracks.filter { track in
+                if track.isPlaceholder { return false }
+                if activeScope.respectsIgnoredList && ignored.contains(track.persistentID) {
+                    return false
+                }
+                return true
+            }
             checkedCount = tracks.count
 
             guard !tracks.isEmpty else {
-                if !isDryRun {
+                if activeScope == .incremental && !isDryRun {
                     state.lastSuccessfulRun = runStart
                     state.pendingPersistentIDs = []
                     try storage.saveState(state)
                 }
-                status = "没有发现需要检查的新增歌曲"
+                status = emptyScanStatusText(for: scope)
                 progress = 1
-                isRunning = false
-                refreshUndoAvailability()
                 return
             }
 
@@ -84,61 +188,85 @@ final class AppModel: ObservableObject {
                 return "\(normalized(groupArtist))|\(normalized($0.album))"
             }
             let sortedGroups = grouped.values.sorted {
-                ($0.first?.artist ?? "") < ($1.first?.artist ?? "")
+                let lhsArtist = ($0.first?.albumArtist.isEmpty == false ? $0.first?.albumArtist : $0.first?.artist) ?? ""
+                let rhsArtist = ($1.first?.albumArtist.isEmpty == false ? $1.first?.albumArtist : $1.first?.artist) ?? ""
+                if lhsArtist != rhsArtist {
+                    return lhsArtist.localizedStandardCompare(rhsArtist) == .orderedAscending
+                }
+                return ($0.first?.album ?? "").localizedStandardCompare($1.first?.album ?? "") == .orderedAscending
             }
             let matcher = MetadataMatcher(
-                rules: try loadRules(),
+                rules: rules,
                 client: client
             )
 
-            var allUpdates: [TrackUpdate] = []
-            var allDisplays: [DisplayChange] = []
+            var matchedItems: [MatchedItem] = []
             var resolved = Set<String>()
+            var processedTracks: [TrackSnapshot] = []
+            var wasCancelled = false
 
             for (index, group) in sortedGroups.enumerated() {
-                let artist = group.first?.artist ?? "未知艺人"
-                let album = group.first?.album ?? "未知专辑"
-                status = "正在核对：\(artist) — \(album)"
+                if Task.isCancelled {
+                    wasCancelled = true
+                    break
+                }
+                let artist = group.first?.artist.isEmpty == false
+                    ? (group.first?.artist ?? "未知艺人")
+                    : (group.first?.albumArtist ?? "未知艺人")
+                let album = group.first?.album.isEmpty == false
+                    ? (group.first?.album ?? "未知专辑")
+                    : "单曲"
+                status = "正在核对 (\(index + 1)/\(sortedGroups.count))：\(artist) — \(album)"
+
                 let matched = await matcher.match(group)
-                allUpdates.append(contentsOf: matched.changes)
-                allDisplays.append(contentsOf: matched.displayChanges)
+                if Task.isCancelled {
+                    wasCancelled = true
+                    break
+                }
+                processedTracks.append(contentsOf: group)
+                matchedItems.append(contentsOf: matched.items)
                 resolved.formUnion(matched.resolvedPersistentIDs)
-                progress = 0.15 + 0.65 * Double(index + 1) / Double(sortedGroups.count)
+                progress = 0.12 + 0.76 * Double(index + 1) / Double(sortedGroups.count)
             }
 
-            if allUpdates.isEmpty {
-                unresolvedTracks = tracks.filter {
-                    !resolved.contains($0.persistentID)
-                }
-                classifyUnresolved()
-                skippedCount = unresolvedTracks.count
-                if !isDryRun {
-                    state.lastSuccessfulRun = runStart
-                    state.pendingPersistentIDs = tracks
-                        .map(\.persistentID)
-                        .filter { !resolved.contains($0) }
-                    try storage.saveState(state)
+            let evaluatedTracks = wasCancelled ? processedTracks : tracks
+            checkedCount = evaluatedTracks.count
+            let changedIDs = Set(matchedItems.map { $0.track.persistentID })
+            unresolvedTracks = evaluatedTracks.filter {
+                !resolved.contains($0.persistentID)
+                    && !changedIDs.contains($0.persistentID)
+            }
+            classifyUnresolved(rules: rules)
+            skippedCount = unresolvedTracks.count
+
+            if matchedItems.isEmpty {
+                if !wasCancelled && !isDryRun {
+                    persistCheckpointAfterScan(
+                        state: &state,
+                        scope: activeScope,
+                        runStart: runStart,
+                        unresolvedIDs: unresolvedTracks.map(\.persistentID),
+                        stagedIDs: [],
+                        resolvedOrAppliedIDs: resolved
+                    )
                 }
                 changes = []
-                status = skippedCount == 0
-                    ? "检查完成，新增歌曲的名称已经正确"
-                    : "检查完成，\(skippedCount) 首无法可靠匹配"
+                stagedChanges = []
+                if wasCancelled {
+                    status = "已停止扫描：已检查 \(evaluatedTracks.count) 首，暂未发现可自动订正项"
+                } else {
+                    status = skippedCount == 0
+                        ? "检查完成，所选范围内歌曲名称已经正确"
+                        : "检查完成，\(skippedCount) 首未能自动确认（可点开手动选择候选）"
+                }
                 progress = 1
-                isRunning = false
-                refreshUndoAvailability()
                 return
             }
 
             if isDryRun {
-                changes = allDisplays
-                let changedIDs = Set(allUpdates.map(\.persistentID))
-                unresolvedTracks = tracks.filter {
-                    !resolved.contains($0.persistentID)
-                        && !changedIDs.contains($0.persistentID)
-                }
-                classifyUnresolved()
+                let allUpdates = matchedItems.map(\.update)
+                changes = matchedItems.map(\.display)
                 changedCount = allUpdates.count
-                skippedCount = unresolvedTracks.count
                 let previewURL = storage.rootURL
                     .appendingPathComponent("last-preview.json")
                 try? JSONEncoder()
@@ -146,15 +274,47 @@ final class AppModel: ObservableObject {
                     .write(to: previewURL, options: .atomic)
                 status = "预览完成：将修正 \(changedCount) 首歌曲"
                 progress = 1
-                isRunning = false
-                refreshUndoAvailability()
                 return
             }
 
-            let changedIDs = Set(allUpdates.map(\.persistentID))
-            let changedTracks = tracks.filter {
-                changedIDs.contains($0.persistentID)
+            // In confirmation mode (or if the user stopped mid-scan), stage changes for review
+            // instead of writing directly to Apple Music.
+            if requireConfirmation || wasCancelled {
+                stagedChanges = matchedItems.map { item in
+                    StagedChange(
+                        track: item.track,
+                        update: item.update,
+                        display: item.display,
+                        isSelected: true,
+                        storefrontLabel: item.storefrontLabel
+                    )
+                }
+                if !wasCancelled {
+                    persistCheckpointAfterScan(
+                        state: &state,
+                        scope: activeScope,
+                        runStart: runStart,
+                        unresolvedIDs: unresolvedTracks.map(\.persistentID),
+                        stagedIDs: stagedChanges.map(\.id),
+                        resolvedOrAppliedIDs: resolved.subtracting(changedIDs)
+                    )
+                } else {
+                    // Preserve discovered staged IDs in pending so they aren't lost on quit.
+                    let existingPending = Set(state.pendingPersistentIDs)
+                    let merged = Array(existingPending.union(stagedChanges.map(\.id)))
+                    state.pendingPersistentIDs = merged
+                    try? storage.saveState(state)
+                }
+                progress = 1
+                status = wasCancelled
+                    ? "已停止扫描：发现 \(stagedChanges.count) 首可订正歌曲，请核对后确认修改"
+                    : "核对完成：发现 \(stagedChanges.count) 首可订正歌曲，请勾选确认后写入"
+                return
             }
+
+            // Automatic apply mode: backup and write immediately.
+            let allUpdates = matchedItems.map(\.update)
+            let changedTracks = matchedItems.map(\.track)
             let backupURL = try storage.saveBackup(
                 previousState: state,
                 tracks: changedTracks
@@ -168,38 +328,183 @@ final class AppModel: ObservableObject {
                 )
             }
 
-            state.lastSuccessfulRun = runStart
             state.lastBackupPath = backupURL.path
-            state.pendingPersistentIDs = tracks
-                .map(\.persistentID)
-                .filter { !resolved.contains($0) && !changedIDs.contains($0) }
-            try storage.saveState(state)
+            persistCheckpointAfterScan(
+                state: &state,
+                scope: activeScope,
+                runStart: runStart,
+                unresolvedIDs: unresolvedTracks.map(\.persistentID),
+                stagedIDs: [],
+                resolvedOrAppliedIDs: resolved.union(changedIDs)
+            )
 
-            changes = allDisplays
-            unresolvedTracks = tracks.filter {
-                !resolved.contains($0.persistentID)
-                    && !changedIDs.contains($0.persistentID)
-            }
-            classifyUnresolved()
-            changedCount = allDisplays.count
-            skippedCount = unresolvedTracks.count
+            changes = matchedItems.map(\.display)
+            changedCount = changes.count
             progress = 1
-            status = changedCount > 0
-                ? "完成：已修正 \(changedCount) 首歌曲"
-                : "检查完成，歌曲名称已经正确"
-            isRunning = false
-            refreshUndoAvailability()
+            status = "完成：已自动修正 \(changedCount) 首歌曲"
         } catch {
             errorMessage = error.localizedDescription
-            unresolvedTracks = []
-            attentionTracks = []
-            likelyCorrectTracks = []
             status = "处理未完成"
             progress = 0
+        }
+    }
+
+    private func persistCheckpointAfterScan(
+        state: inout AppState,
+        scope: ScanScope,
+        runStart: Date,
+        unresolvedIDs: [String],
+        stagedIDs: [String],
+        resolvedOrAppliedIDs: Set<String>
+    ) {
+        switch scope {
+        case .incremental:
+            state.lastSuccessfulRun = runStart
+            state.pendingPersistentIDs = Array(Set(unresolvedIDs + stagedIDs))
+        case .fullLibrary:
+            state.lastSuccessfulRun = runStart
+            // Keep only unconfirmed staged items in pending so future incremental scans
+            // stay instant and don't re-query hundreds of unmatchable old tracks.
+            state.pendingPersistentIDs = stagedIDs
+        case .musicSelection, .selectedAlbums, .droppedFiles:
+            var updatedPending = Set(state.pendingPersistentIDs)
+            updatedPending.subtract(resolvedOrAppliedIDs)
+            updatedPending.formUnion(stagedIDs)
+            state.pendingPersistentIDs = Array(updatedPending)
+        }
+        try? storage.saveState(state)
+    }
+
+    // MARK: - Staged Confirmation Operations
+
+    func toggleStagedSelection(_ id: String) {
+        guard let index = stagedChanges.firstIndex(where: { $0.id == id }) else { return }
+        stagedChanges[index].isSelected.toggle()
+    }
+
+    func setAllStagedSelected(_ selected: Bool) {
+        for index in stagedChanges.indices {
+            stagedChanges[index].isSelected = selected
+        }
+    }
+
+    func updateStagedItem(
+        for track: TrackSnapshot,
+        title: String,
+        album: String,
+        artist: String,
+        albumArtist: String,
+        sourceLabel: String
+    ) {
+        guard let index = stagedChanges.firstIndex(where: { $0.id == track.persistentID }) else {
+            return
+        }
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanAlbum = album.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanAlbumArtist = albumArtist.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let finalTitle = cleanTitle.isEmpty ? track.name : cleanTitle
+        let finalAlbum = cleanAlbum.isEmpty ? track.album : cleanAlbum
+        let finalArtist = cleanArtist.isEmpty ? track.artist : cleanArtist
+        let finalAlbumArtist = cleanAlbumArtist.isEmpty ? track.albumArtist : cleanAlbumArtist
+
+        let hasChange = finalTitle != track.name
+            || finalAlbum != track.album
+            || finalArtist != track.artist
+            || finalAlbumArtist != track.albumArtist
+
+        guard hasChange else {
+            stagedChanges.remove(at: index)
+            status = "「\(track.name)」无改动，已从待确认列表移除"
+            return
+        }
+
+        let update = TrackUpdate(
+            persistentID: track.persistentID,
+            name: finalTitle != track.name ? finalTitle : nil,
+            sortName: finalTitle != track.name ? finalTitle : nil,
+            album: finalAlbum != track.album ? finalAlbum : nil,
+            sortAlbum: finalAlbum != track.album ? finalAlbum : nil,
+            artist: finalArtist != track.artist ? finalArtist : nil,
+            sortArtist: finalArtist != track.artist ? finalArtist : nil,
+            albumArtist: finalAlbumArtist != track.albumArtist ? finalAlbumArtist : nil,
+            sortAlbumArtist: finalAlbumArtist != track.albumArtist ? finalAlbumArtist : nil
+        )
+        let display = DisplayChange(
+            persistentID: track.persistentID,
+            oldTitle: track.name,
+            newTitle: finalTitle,
+            oldAlbum: track.album,
+            newAlbum: finalAlbum,
+            oldArtist: track.artist,
+            newArtist: finalArtist,
+            storefrontLabel: sourceLabel,
+            backupEntry: BackupEntry(track: track)
+        )
+        stagedChanges[index].update = update
+        stagedChanges[index].display = display
+        stagedChanges[index].storefrontLabel = sourceLabel
+        stagedChanges[index].isSelected = true
+        status = "已更新「\(finalTitle)」的待确认内容"
+    }
+
+    func applySelectedStagedChanges() async {
+        guard !isRunning else { return }
+        let selected = stagedChanges.filter(\.isSelected)
+        guard !selected.isEmpty else { return }
+
+        isRunning = true
+        errorMessage = nil
+        status = "正在将 \(selected.count) 首歌曲写入 Apple Music…"
+        progress = 0.4
+
+        defer {
             isRunning = false
             refreshUndoAvailability()
         }
+
+        do {
+            var state = storage.loadState()
+            let backupURL = try storage.saveBackup(
+                previousState: state,
+                tracks: selected.map(\.track)
+            )
+            let result = try await music.applyUpdates(selected.map(\.update))
+            if !result.missing.isEmpty {
+                throw AppError.message(
+                    "有 \(result.missing.count) 首歌在写入前已不在资料库中。"
+                )
+            }
+
+            let appliedIDs = Set(selected.map(\.id))
+            state.lastBackupPath = backupURL.path
+            state.pendingPersistentIDs.removeAll { appliedIDs.contains($0) }
+            try storage.saveState(state)
+
+            let appliedDisplays = selected.map(\.display)
+            changes.removeAll { appliedIDs.contains($0.persistentID) }
+            changes.insert(contentsOf: appliedDisplays, at: 0)
+            stagedChanges.removeAll { appliedIDs.contains($0.id) }
+            changedCount = changes.count
+            progress = 1
+            status = stagedChanges.isEmpty
+                ? "完成：已确认修正 \(selected.count) 首歌曲"
+                : "已修正 \(selected.count) 首歌曲（仍有 \(stagedChanges.count) 首未勾选保留在待确认）"
+        } catch {
+            errorMessage = error.localizedDescription
+            status = "写入未完成"
+        }
     }
+
+    func ignoreStagedItems(_ items: [StagedChange]) {
+        guard !items.isEmpty else { return }
+        ignoreTracks(items.map(\.track))
+        let ids = Set(items.map(\.id))
+        stagedChanges.removeAll { ids.contains($0.id) }
+    }
+
+    // MARK: - Rollback (Batch & Single-Track)
 
     func undoLastRun() async {
         guard !isRunning else { return }
@@ -213,26 +518,18 @@ final class AppModel: ObservableObject {
         errorMessage = nil
         status = "正在撤销上次修改…"
         progress = 0.35
-        let updates = backup.entries.map {
-            TrackUpdate(
-                persistentID: $0.persistentID,
-                name: $0.name,
-                sortName: $0.sortName,
-                album: $0.album,
-                sortAlbum: $0.sortAlbum,
-                artist: $0.artist,
-                sortArtist: $0.sortArtist,
-                albumArtist: $0.albumArtist,
-                sortAlbumArtist: $0.sortAlbumArtist
-            )
-        }
+        let updates = backup.entries.map(\.revertUpdate)
+        let revertedIDs = Set(backup.entries.map(\.persistentID))
 
         do {
             _ = try await music.applyUpdates(updates)
             var restored = backup.previousState
+            restored.requireConfirmation = requireConfirmation
             restored.lastBackupPath = nil
             try storage.saveState(restored)
             try? FileManager.default.removeItem(at: url)
+            changes.removeAll { revertedIDs.contains($0.persistentID) }
+            changedCount = changes.count
             status = "已撤销 \(updates.count) 首歌曲的名称修改"
             progress = 1
             isRunning = false
@@ -244,28 +541,97 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func revertSingleChange(_ change: DisplayChange) async {
+        guard !isRunning, let backup = change.backupEntry else { return }
+        isRunning = true
+        errorMessage = nil
+        status = "正在还原「\(backup.name)」…"
+        defer {
+            isRunning = false
+            refreshUndoAvailability()
+        }
+
+        do {
+            let result = try await music.applyUpdates([backup.revertUpdate])
+            if !result.missing.isEmpty {
+                throw AppError.message("该歌曲已不在 Apple Music 资料库中。")
+            }
+            var state = storage.loadState()
+            state.ignoredPersistentIDs.removeAll { $0 == change.persistentID }
+            try? storage.saveState(state)
+
+            changes.removeAll { $0.persistentID == change.persistentID }
+            history.removeAll { $0.persistentID == change.persistentID }
+            storage.saveHistory(history)
+            changedCount = changes.count
+            status = "已将「\(change.newTitle)」还原为「\(backup.name)」"
+        } catch {
+            errorMessage = error.localizedDescription
+            status = "单曲还原失败"
+        }
+    }
+
+    func revertHistoryRecord(_ record: ManualResolutionRecord) async {
+        guard !isRunning else { return }
+        if !record.hasMetadataChange {
+            restoreFromHistory(record)
+            return
+        }
+        isRunning = true
+        errorMessage = nil
+        status = "正在还原「\(record.oldTitle)」…"
+        defer {
+            isRunning = false
+            refreshUndoAvailability()
+        }
+
+        do {
+            let result = try await music.applyUpdates([record.backupEntry.revertUpdate])
+            if !result.missing.isEmpty {
+                throw AppError.message("该歌曲已不在 Apple Music 资料库中。")
+            }
+            var state = storage.loadState()
+            state.ignoredPersistentIDs.removeAll { $0 == record.persistentID }
+            if !state.pendingPersistentIDs.contains(record.persistentID) {
+                state.pendingPersistentIDs.append(record.persistentID)
+            }
+            try? storage.saveState(state)
+
+            changes.removeAll { $0.persistentID == record.persistentID }
+            changedCount = changes.count
+            history.removeAll { $0.id == record.id }
+            storage.saveHistory(history)
+            status = "已还原「\(record.oldTitle)」并移出忽略列表"
+        } catch {
+            errorMessage = error.localizedDescription
+            status = "还原失败"
+        }
+    }
+
     private func refreshUndoAvailability() {
         canUndo = storage.loadLatestBackup() != nil
     }
+
+    // MARK: - Candidate Lookup & Manual Resolution
 
     func fetchCandidates(
         for track: TrackSnapshot,
         customQuery: String? = nil
     ) async -> [CandidateOption] {
+        let rules = cachedRules ?? (try? loadRules()) ?? .empty
         let queryArtist: String
         let queryTerm: String
         if let custom = customQuery?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
             queryArtist = ""
             queryTerm = custom
         } else {
-            let rules = (try? loadRules()) ?? .empty
             let mappedArtist = rules.artists[track.artist] ?? track.artist
             queryArtist = mappedArtist.isEmpty ? track.albumArtist : mappedArtist
             queryTerm = track.name
         }
 
         let storefronts: [(code: String, lang: String, label: String)]
-        if likelyChineseMetadata(track) {
+        if likelyChineseMetadata(track, rules: rules) {
             storefronts = [
                 ("cn", "zh_cn", "中国区"),
                 ("hk", "zh_hk", "香港区"),
@@ -304,18 +670,21 @@ final class AppModel: ObservableObject {
 
                 var score = 0.0
                 if normalized(trackName) == normalized(track.name) { score += 40 }
-                else if normalized(trackName).contains(normalized(track.name))
+                else if !normalized(track.name).isEmpty,
+                        normalized(trackName).contains(normalized(track.name))
                             || normalized(track.name).contains(normalized(trackName)) {
                     score += 18
                 }
                 if normalized(artistName) == normalized(track.artist)
                     || normalized(artistName) == normalized(queryArtist) {
                     score += 35
-                } else if normalized(artistName).contains(normalized(track.artist))
+                } else if !normalized(track.artist).isEmpty,
+                          normalized(artistName).contains(normalized(track.artist))
                             || normalized(track.artist).contains(normalized(artistName)) {
                     score += 16
                 }
-                if normalized(collectionName) == normalized(track.album) {
+                if !normalized(track.album).isEmpty
+                    && normalized(collectionName) == normalized(track.album) {
                     score += 25
                 }
                 let durationSec = item.trackTimeMillis.map { Double($0) / 1000.0 }
@@ -346,7 +715,7 @@ final class AppModel: ObservableObject {
 
         return scored
             .sorted { $0.score > $1.score }
-            .prefix(10)
+            .prefix(12)
             .map(\.option)
     }
 
@@ -431,8 +800,9 @@ final class AppModel: ObservableObject {
             history.insert(record, at: 0)
             storage.saveHistory(history)
 
+            stagedChanges.removeAll { $0.id == track.persistentID }
             unresolvedTracks.removeAll { $0.persistentID == track.persistentID }
-            classifyUnresolved()
+            classifyUnresolved(rules: cachedRules ?? .empty)
             skippedCount = unresolvedTracks.count
 
             if hasMetadataChange {
@@ -443,14 +813,16 @@ final class AppModel: ObservableObject {
                     oldAlbum: track.album,
                     newAlbum: finalAlbum,
                     oldArtist: track.artist,
-                    newArtist: finalArtist
+                    newArtist: finalArtist,
+                    storefrontLabel: actionLabel,
+                    backupEntry: BackupEntry(track: track)
                 )
                 changes.removeAll { $0.persistentID == track.persistentID }
                 changes.insert(display, at: 0)
                 changedCount = changes.count
-                status = "已更新「\(finalTitle)」并加入忽略列表"
+                status = "已更新「\(finalTitle)」并记录到历史"
             } else {
-                status = "已忽略「\(track.name)」，后续扫描不再提示"
+                status = "已忽略「\(track.name)」，后续自动扫描不再提示"
             }
             errorMessage = nil
             refreshUndoAvailability()
@@ -504,11 +876,12 @@ final class AppModel: ObservableObject {
             history.insert(contentsOf: newRecords, at: 0)
             storage.saveHistory(history)
 
+            stagedChanges.removeAll { ids.contains($0.id) }
             unresolvedTracks.removeAll { ids.contains($0.persistentID) }
-            classifyUnresolved()
+            classifyUnresolved(rules: cachedRules ?? .empty)
             skippedCount = unresolvedTracks.count
             status = tracks.count == 1
-                ? "已忽略「\(tracks[0].name)」，后续扫描不再提示"
+                ? "已忽略「\(tracks[0].name)」，后续自动扫描不再提示"
                 : "已批量保持原样并忽略 \(tracks.count) 首歌曲"
             errorMessage = nil
         } catch {
@@ -552,11 +925,79 @@ final class AppModel: ObservableObject {
         )
     }
 
-    private func classifyUnresolved() {
-        attentionTracks = unresolvedTracks.filter(likelyNeedsJapaneseMetadata)
-        likelyCorrectTracks = unresolvedTracks.filter {
-            !likelyNeedsJapaneseMetadata($0)
+    // MARK: - Helpers
+
+    private func classifyUnresolved(rules: CuratedRules) {
+        attentionTracks = unresolvedTracks.filter {
+            likelyNeedsJapaneseMetadata($0, rules: rules)
         }
+        likelyCorrectTracks = unresolvedTracks.filter {
+            !likelyNeedsJapaneseMetadata($0, rules: rules)
+        }
+    }
+
+    private func readingStatusText(for scope: ScanScope) -> String {
+        switch scope {
+        case .incremental:
+            return "正在读取 Apple Music 新增歌曲…"
+        case .fullLibrary:
+            return "正在读取 Apple Music 全部资料库曲目…"
+        case .musicSelection:
+            return "正在读取音乐 App 当前选中的曲目…"
+        case .selectedAlbums(_, let label):
+            return "正在读取\(label)的曲目…"
+        case .droppedFiles:
+            return "正在匹配拖入的音频文件…"
+        }
+    }
+
+    private func emptyScanStatusText(for scope: ScanScope) -> String {
+        switch scope {
+        case .incremental:
+            return "没有发现需要检查的新增歌曲（可通过底部“选择专辑”或“全库扫描”检查早期曲目）"
+        case .fullLibrary:
+            return "资料库中没有可检查的歌曲"
+        case .musicSelection:
+            return "未检测到选中项：请先在“音乐”App 中选中歌曲或专辑"
+        case .selectedAlbums(_, let label):
+            return "\(label)中没有可检查的歌曲"
+        case .droppedFiles:
+            return "拖入的文件不在本地资料库中（流媒体歌曲可在音乐 App 选中后点“检查选中项”）"
+        }
+    }
+
+    private static func collectAudioPaths(from urls: [URL]) -> [String] {
+        let fm = FileManager.default
+        var collected = Set<String>()
+
+        func recordFile(_ fileURL: URL) {
+            let ext = fileURL.pathExtension.lowercased()
+            guard supportedAudioExtensions.contains(ext) else { return }
+            collected.insert(fileURL.path.precomposedStringWithCanonicalMapping)
+            let resolved = fileURL.standardizedFileURL.resolvingSymlinksInPath().path
+            collected.insert(resolved.precomposedStringWithCanonicalMapping)
+        }
+
+        for url in urls {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else {
+                continue
+            }
+            if isDir.boolValue {
+                if let enumerator = fm.enumerator(
+                    at: url,
+                    includingPropertiesForKeys: [.isRegularFileKey],
+                    options: [.skipsHiddenFiles]
+                ) {
+                    for case let itemURL as URL in enumerator {
+                        recordFile(itemURL)
+                    }
+                }
+            } else {
+                recordFile(url)
+            }
+        }
+        return Array(collected)
     }
 
     private func loadRules() throws -> CuratedRules {

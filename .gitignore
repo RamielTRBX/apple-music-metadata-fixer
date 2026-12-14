@@ -2,6 +2,7 @@
 .build/
 *.app/
 *.dmg
+*.zip
 *.iconset/
 icon-test/
 icon-test-app/
