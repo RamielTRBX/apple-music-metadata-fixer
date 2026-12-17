@@ -110,6 +110,41 @@ actor ITunesClient {
         return payload.results.first
     }
 
+    func lookupCollectionTracks(
+        id: Int,
+        country: String = "jp",
+        lang: String = "ja_jp"
+    ) async throws -> [OnlineTrack] {
+        try Task.checkCancellation()
+        let key = "tracks|\(country)|\(lang)|\(id)"
+        if let cached = cache[key] {
+            return cached
+        }
+
+        var components = URLComponents(string: "https://itunes.apple.com/lookup")!
+        components.queryItems = [
+            URLQueryItem(name: "id", value: String(id)),
+            URLQueryItem(name: "entity", value: "song"),
+            URLQueryItem(name: "country", value: country),
+            URLQueryItem(name: "lang", value: lang),
+            URLQueryItem(name: "limit", value: "200")
+        ]
+        var request = URLRequest(url: components.url!)
+        request.timeoutInterval = 20
+        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode) else {
+            throw AppError.message("无法读取该专辑的完整曲目列表。")
+        }
+        let payload = try JSONDecoder().decode(SearchResponse.self, from: data)
+        let songs = payload.results.filter { $0.trackName != nil && $0.collectionId != nil }
+        cache[key] = songs
+        try? await Task.sleep(nanoseconds: 140_000_000)
+        return songs
+    }
+
     func artworkHash(urlString: String) async -> UInt64? {
         if Task.isCancelled { return nil }
         if let cached = artworkCache[urlString] {

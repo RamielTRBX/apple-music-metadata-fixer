@@ -26,11 +26,21 @@ struct MetadataMatcher {
 
         let curatedArtist = rules.artists[first.artist] ?? first.artist
         let curatedAlbum = rules.albums[first.album] ?? first.album
-        let searchArtist = curatedArtist.isEmpty ? first.albumArtist : curatedArtist
+        let distinctArtists = Set(tracks.map { normalized($0.artist) }.filter { !$0.isEmpty })
+        let isCompilation = distinctArtists.count >= 3
+            || tracks.contains { ["群星", "Various Artists", "Compilation"].contains($0.albumArtist) }
         let searchAlbum = curatedAlbum.isEmpty ? first.album : curatedAlbum
+        let searchArtist: String
+        if isCompilation && !searchAlbum.isEmpty {
+            // For multi-artist compilations / box sets, querying by album title alone
+            // avoids biasing iTunes Search toward a single track's artist.
+            searchArtist = ""
+        } else {
+            searchArtist = curatedArtist.isEmpty ? first.albumArtist : curatedArtist
+        }
 
         let hasCurated = tracks.contains(where: { rules.hasRule(for: $0) })
-        let isChineseGroup = !hasCurated && tracks.contains(where: {
+        let isChineseGroup = !hasCurated && !isCompilation && tracks.contains(where: {
             likelyChineseMetadata($0, rules: rules)
         })
         let needsJapaneseGroup = hasCurated || tracks.contains(where: {
@@ -67,6 +77,7 @@ struct MetadataMatcher {
                     artist: searchArtist,
                     album: searchAlbum,
                     storefrontCountry: store.country,
+                    storefrontLang: store.lang,
                     preferJapaneseTitles: needsJapaneseGroup,
                     isTitleFallback: false
                 )
@@ -99,6 +110,7 @@ struct MetadataMatcher {
                         artist: searchArtist,
                         album: searchAlbum,
                         storefrontCountry: store.country,
+                        storefrontLang: store.lang,
                         preferJapaneseTitles: needsJapaneseGroup,
                         isTitleFallback: true
                     )
@@ -402,15 +414,37 @@ private extension MetadataMatcher {
         artist: String,
         album: String,
         storefrontCountry: String,
+        storefrontLang: String,
         preferJapaneseTitles: Bool,
         isTitleFallback: Bool = false
     ) async -> CandidateCollection? {
-        let grouped = Dictionary(
+        var grouped = Dictionary(
             grouping: results.filter {
                 $0.collectionId != nil && $0.trackName != nil
             },
             by: { $0.collectionId! }
         )
+
+        // Hydrate full album tracklists for multi-track albums & box sets when
+        // iTunes Search returned only a partial subset of tracks from a collection.
+        if tracks.count >= 4 {
+            let topCollectionIDs = grouped
+                .sorted { $0.value.count > $1.value.count }
+                .prefix(3)
+                .map(\.key)
+            for cid in topCollectionIDs {
+                if Task.isCancelled { return nil }
+                if let existing = grouped[cid], existing.count < tracks.count {
+                    if let fullTracks = try? await client.lookupCollectionTracks(
+                        id: cid,
+                        country: storefrontCountry,
+                        lang: storefrontLang
+                    ), fullTracks.count > existing.count {
+                        grouped[cid] = fullTracks
+                    }
+                }
+            }
+        }
 
         let normSearchAlbum = normalized(album)
         let normSearchArtist = normalized(artist)
@@ -523,10 +557,11 @@ private extension MetadataMatcher {
             var hasIdentity = candidate.hasIdentitySignal
 
             // Cross-script identity verification: when local tags are in Romaji/English
-            // (e.g. "Yorushika - Creation - EP") and JP storefront returned Japanese script
-            // ("ヨルシカ - 創作 - EP"), verify against Apple's English collection header.
+            // (e.g. "Yorushika - Creation - EP" or "Ghost In The Shell Superb Music") and
+            // JP storefront returned Japanese script ("ヨルシカ - 創作 - EP" / "攻殻機動隊 superb music"),
+            // verify against Apple's English collection header.
             if !hasIdentity && storefrontCountry == "jp" && rankIndex < 3
-                && !containsJapanese(artist) {
+                && (!containsJapanese(artist) || !containsJapanese(album)) {
                 if let enHeader = await client.lookupCollectionHeader(
                     id: candidate.id,
                     country: "us",

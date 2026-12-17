@@ -118,6 +118,11 @@ struct ContentView: View {
         .onChange(of: selectedTab) { _, _ in
             selectedTrackIDs.removeAll()
         }
+        .onChange(of: model.stagedChanges.count) { oldCount, newCount in
+            if oldCount == 0 && newCount > 0 {
+                selectedTab = .changes
+            }
+        }
         .sheet(item: $editingTarget) { target in
             TrackResolutionSheet(model: model, target: target)
         }
@@ -1194,9 +1199,11 @@ private struct TrackResolutionSheet: View {
     @State private var searchQuery: String
     @State private var candidates: [CandidateOption] = []
     @State private var isLoadingCandidates = false
+    @State private var isApplyingAlbum = false
     @State private var isSaving = false
 
     private var track: TrackSnapshot { target.track }
+    private var sameAlbumCount: Int { model.sameAlbumTracks(for: track).count }
 
     init(model: AppModel, target: EditingTarget) {
         self.model = model
@@ -1242,10 +1249,10 @@ private struct TrackResolutionSheet: View {
                 VStack(alignment: .leading, spacing: 16) {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Text("在线候选匹配")
+                            Text(isApplyingAlbum ? "正在拉取完整专辑曲目表并批量匹配…" : "在线候选匹配")
                                 .font(.system(size: 12.5, weight: .semibold))
                             Spacer()
-                            if isLoadingCandidates {
+                            if isLoadingCandidates || isApplyingAlbum {
                                 ProgressView()
                                     .controlSize(.small)
                                     .scaleEffect(0.7)
@@ -1308,6 +1315,22 @@ private struct TrackResolutionSheet: View {
                                                 .foregroundStyle(.secondary)
                                             }
                                             Spacer()
+                                            if option.collectionId != nil && sameAlbumCount >= 2 {
+                                                Button("套用整专 (\(sameAlbumCount)首)") {
+                                                    Task {
+                                                        isApplyingAlbum = true
+                                                        let ok = await model.applyCandidateAlbum(option, for: track)
+                                                        isApplyingAlbum = false
+                                                        if ok { dismiss() }
+                                                    }
+                                                }
+                                                .buttonStyle(.bordered)
+                                                .tint(.accentColor)
+                                                .controlSize(.small)
+                                                .disabled(isSaving || isApplyingAlbum)
+                                                .help("拉取「\(option.collectionName)」完整曲目表，按碟号、曲序与时长一次性匹配本专辑全部 \(sameAlbumCount) 首歌曲并放入待确认列表")
+                                            }
+
                                             Button("填入") {
                                                 titleDraft = option.trackName
                                                 albumDraft = option.collectionName
@@ -1315,6 +1338,7 @@ private struct TrackResolutionSheet: View {
                                             }
                                             .buttonStyle(.bordered)
                                             .controlSize(.small)
+                                            .disabled(isSaving || isApplyingAlbum)
 
                                             if target.isStagedPreview {
                                                 Button("选用此候选") {
@@ -1465,7 +1489,7 @@ private struct TrackResolutionSheet: View {
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
         }
-        .frame(width: 600, height: 560)
+        .frame(width: 650, height: 570)
         .background(Color(nsColor: .windowBackgroundColor))
         .task {
             await loadCandidates(custom: nil)

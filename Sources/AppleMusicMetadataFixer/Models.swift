@@ -160,6 +160,7 @@ struct ApplyRequest: Codable {
 struct ApplyResult: Codable {
     let updated: Int
     let missing: [String]
+    let failed: [String]?
 }
 
 struct BackupEntry: Codable, Hashable {
@@ -314,11 +315,14 @@ struct ManualResolutionRecord: Codable, Identifiable, Hashable {
 
 struct CandidateOption: Identifiable, Hashable {
     let id: String
+    let collectionId: Int?
     let trackName: String
     let collectionName: String
     let artistName: String
     let trackNumber: Int?
     let durationSeconds: Double?
+    let storefrontCode: String
+    let storefrontLang: String
     let storefrontLabel: String
     let artworkUrl: String?
 }

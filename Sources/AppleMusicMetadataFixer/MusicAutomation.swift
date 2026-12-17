@@ -154,7 +154,7 @@ struct MusicAutomation {
 
     func applyUpdates(_ updates: [TrackUpdate]) async throws -> ApplyResult {
         guard !updates.isEmpty else {
-            return ApplyResult(updated: 0, missing: [])
+            return ApplyResult(updated: 0, missing: [], failed: [])
         }
         let data = try await executeScript(
             resource: "music_apply",

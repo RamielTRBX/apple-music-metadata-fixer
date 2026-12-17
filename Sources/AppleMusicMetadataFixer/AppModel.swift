@@ -322,11 +322,9 @@ final class AppModel: ObservableObject {
 
             status = "正在写入 Apple Music…"
             let result = try await music.applyUpdates(allUpdates)
-            if !result.missing.isEmpty {
-                throw AppError.message(
-                    "有 \(result.missing.count) 首歌在写入前已不在资料库中。"
-                )
-            }
+            let failedIDs = Set(result.failed ?? []).union(result.missing)
+            let succeededItems = matchedItems.filter { !failedIDs.contains($0.track.persistentID) }
+            let appliedIDs = Set(succeededItems.map { $0.track.persistentID })
 
             state.lastBackupPath = backupURL.path
             persistCheckpointAfterScan(
@@ -335,13 +333,18 @@ final class AppModel: ObservableObject {
                 runStart: runStart,
                 unresolvedIDs: unresolvedTracks.map(\.persistentID),
                 stagedIDs: [],
-                resolvedOrAppliedIDs: resolved.union(changedIDs)
+                resolvedOrAppliedIDs: resolved.union(appliedIDs)
             )
 
-            changes = matchedItems.map(\.display)
+            changes = succeededItems.map(\.display)
             changedCount = changes.count
             progress = 1
-            status = "完成：已自动修正 \(changedCount) 首歌曲"
+            if !failedIDs.isEmpty {
+                errorMessage = "有 \(failedIDs.count) 首歌曲被 Apple Music 拒绝写入（可能为只读文件或受限云端曲目），其余 \(succeededItems.count) 首已成功更新。"
+                status = "部分完成：已自动修正 \(changedCount) 首，\(failedIDs.count) 首无法写入"
+            } else {
+                status = "完成：已自动修正 \(changedCount) 首歌曲"
+            }
         } catch {
             errorMessage = error.localizedDescription
             status = "处理未完成"
@@ -471,26 +474,28 @@ final class AppModel: ObservableObject {
                 tracks: selected.map(\.track)
             )
             let result = try await music.applyUpdates(selected.map(\.update))
-            if !result.missing.isEmpty {
-                throw AppError.message(
-                    "有 \(result.missing.count) 首歌在写入前已不在资料库中。"
-                )
-            }
+            let failedIDs = Set(result.failed ?? []).union(result.missing)
+            let succeeded = selected.filter { !failedIDs.contains($0.id) }
+            let appliedIDs = Set(succeeded.map(\.id))
 
-            let appliedIDs = Set(selected.map(\.id))
             state.lastBackupPath = backupURL.path
             state.pendingPersistentIDs.removeAll { appliedIDs.contains($0) }
             try storage.saveState(state)
 
-            let appliedDisplays = selected.map(\.display)
+            let appliedDisplays = succeeded.map(\.display)
             changes.removeAll { appliedIDs.contains($0.persistentID) }
             changes.insert(contentsOf: appliedDisplays, at: 0)
             stagedChanges.removeAll { appliedIDs.contains($0.id) }
             changedCount = changes.count
             progress = 1
-            status = stagedChanges.isEmpty
-                ? "完成：已确认修正 \(selected.count) 首歌曲"
-                : "已修正 \(selected.count) 首歌曲（仍有 \(stagedChanges.count) 首未勾选保留在待确认）"
+            if !failedIDs.isEmpty {
+                errorMessage = "有 \(failedIDs.count) 首歌曲被 Apple Music 拒绝写入（可能为只读本地文件或受限云端曲目），其余 \(succeeded.count) 首已成功更新。"
+                status = "部分完成：已修正 \(succeeded.count) 首，\(failedIDs.count) 首无法写入"
+            } else {
+                status = stagedChanges.isEmpty
+                    ? "完成：已确认修正 \(succeeded.count) 首歌曲"
+                    : "已修正 \(succeeded.count) 首歌曲（仍有 \(stagedChanges.count) 首未勾选保留在待确认）"
+            }
         } catch {
             errorMessage = error.localizedDescription
             status = "写入未完成"
@@ -701,11 +706,14 @@ final class AppModel: ObservableObject {
 
                 let option = CandidateOption(
                     id: "\(store.code):\(item.collectionId ?? 0):\(dedupeKey)",
+                    collectionId: item.collectionId,
                     trackName: trackName,
                     collectionName: collectionName,
                     artistName: artistName,
                     trackNumber: item.trackNumber,
                     durationSeconds: durationSec,
+                    storefrontCode: store.code,
+                    storefrontLang: store.lang,
                     storefrontLabel: store.label,
                     artworkUrl: item.artworkUrl100
                 )
@@ -717,6 +725,185 @@ final class AppModel: ObservableObject {
             .sorted { $0.score > $1.score }
             .prefix(12)
             .map(\.option)
+    }
+
+    func sameAlbumTracks(for track: TrackSnapshot) -> [TrackSnapshot] {
+        let targetAlbum = normalized(track.album)
+        guard !targetAlbum.isEmpty else { return [track] }
+        var byID: [String: TrackSnapshot] = [track.persistentID: track]
+        for candidate in unresolvedTracks where normalized(candidate.album) == targetAlbum {
+            byID[candidate.persistentID] = candidate
+        }
+        for staged in stagedChanges where normalized(staged.track.album) == targetAlbum {
+            byID[staged.track.persistentID] = staged.track
+        }
+        return byID.values.sorted {
+            if $0.discNumber != $1.discNumber { return $0.discNumber < $1.discNumber }
+            if $0.trackNumber != $1.trackNumber { return $0.trackNumber < $1.trackNumber }
+            return $0.name < $1.name
+        }
+    }
+
+    func applyCandidateAlbum(
+        _ option: CandidateOption,
+        for anchorTrack: TrackSnapshot
+    ) async -> Bool {
+        guard let collectionId = option.collectionId else {
+            errorMessage = "该候选项缺少专辑编号，无法整专匹配。"
+            return false
+        }
+        let albumTracks = sameAlbumTracks(for: anchorTrack)
+        guard !albumTracks.isEmpty else { return false }
+
+        errorMessage = nil
+        status = "正在拉取「\(option.collectionName)」完整曲目并匹配整张专辑（共 \(albumTracks.count) 首）…"
+
+        do {
+            let onlineTracks = try await client.lookupCollectionTracks(
+                id: collectionId,
+                country: option.storefrontCode,
+                lang: option.storefrontLang
+            )
+            guard !onlineTracks.isEmpty else {
+                errorMessage = "未能获取到「\(option.collectionName)」的完整曲目列表。"
+                return false
+            }
+
+            let rules = cachedRules ?? (try? loadRules()) ?? .empty
+            var matchedIDs = Set<String>()
+            var newStaged: [StagedChange] = []
+            var alreadyCorrectCount = 0
+
+            for local in albumTracks {
+                guard let online = matchTrackInExplicitAlbum(local, in: onlineTracks) else {
+                    continue
+                }
+                matchedIDs.insert(local.persistentID)
+
+                let targetTitle = online.trackName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let targetAlbum = online.collectionName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    ?? option.collectionName
+                let finalTitle = (targetTitle?.isEmpty == false) ? targetTitle! : local.name
+                let finalAlbum = targetAlbum.isEmpty ? local.album : targetAlbum
+
+                let titleChanged = finalTitle != local.name && normalized(finalTitle) != normalized(local.name)
+                let albumChanged = finalAlbum != local.album && normalized(finalAlbum) != normalized(local.album)
+
+                if titleChanged || albumChanged {
+                    let update = TrackUpdate(
+                        persistentID: local.persistentID,
+                        name: titleChanged ? finalTitle : nil,
+                        sortName: titleChanged ? finalTitle : nil,
+                        album: albumChanged ? finalAlbum : nil,
+                        sortAlbum: albumChanged ? finalAlbum : nil,
+                        artist: nil,
+                        sortArtist: nil,
+                        albumArtist: nil,
+                        sortAlbumArtist: nil
+                    )
+                    let display = DisplayChange(
+                        persistentID: local.persistentID,
+                        oldTitle: local.name,
+                        newTitle: titleChanged ? finalTitle : local.name,
+                        oldAlbum: local.album,
+                        newAlbum: albumChanged ? finalAlbum : local.album,
+                        oldArtist: local.artist,
+                        newArtist: local.artist,
+                        storefrontLabel: "\(option.storefrontLabel)·整专",
+                        backupEntry: BackupEntry(track: local)
+                    )
+                    newStaged.append(
+                        StagedChange(
+                            track: local,
+                            update: update,
+                            display: display,
+                            isSelected: true,
+                            storefrontLabel: "\(option.storefrontLabel)·整专"
+                        )
+                    )
+                } else {
+                    alreadyCorrectCount += 1
+                }
+            }
+
+            guard !matchedIDs.isEmpty else {
+                errorMessage = "「\(option.collectionName)」中的曲序与时长未能匹配当前专辑中的任何曲目。"
+                return false
+            }
+
+            let stagedIDs = Set(newStaged.map(\.id))
+            stagedChanges.removeAll { stagedIDs.contains($0.id) }
+            stagedChanges.insert(contentsOf: newStaged, at: 0)
+
+            unresolvedTracks.removeAll { matchedIDs.contains($0.persistentID) }
+            classifyUnresolved(rules: rules)
+            skippedCount = unresolvedTracks.count
+
+            var state = storage.loadState()
+            let pendingSet = Set(state.pendingPersistentIDs)
+                .subtracting(matchedIDs.subtracting(stagedIDs))
+                .union(stagedIDs)
+            state.pendingPersistentIDs = Array(pendingSet)
+            try? storage.saveState(state)
+
+            let unmatchedCount = albumTracks.count - matchedIDs.count
+            if newStaged.isEmpty {
+                status = "已核对「\(option.collectionName)」，\(alreadyCorrectCount) 首曲目名称已完全一致"
+            } else if unmatchedCount > 0 {
+                status = "已按「\(option.collectionName)」整专匹配 \(newStaged.count) 首待确认（另有 \(unmatchedCount) 首未匹配留在待处理）"
+            } else {
+                status = "已按「\(option.collectionName)」整专匹配全部 \(newStaged.count) 首，请确认后一键写入"
+            }
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    private func matchTrackInExplicitAlbum(
+        _ local: TrackSnapshot,
+        in candidates: [OnlineTrack]
+    ) -> OnlineTrack? {
+        func durationDiff(_ online: OnlineTrack) -> Double {
+            guard let ms = online.trackTimeMillis, local.duration > 0 else { return .infinity }
+            return abs(Double(ms) / 1000.0 - local.duration)
+        }
+
+        // 1. Exact (discNumber, trackNumber) with duration agreement (<= 10s)
+        if local.trackNumber > 0 {
+            let exactPos = candidates.filter {
+                ($0.discNumber ?? 1) == local.discNumber
+                    && ($0.trackNumber ?? 0) == local.trackNumber
+            }
+            if let match = exactPos.first(where: { durationDiff($0) <= 10 }) {
+                return match
+            }
+            // If user explicitly chose this album and duration is missing on either side, accept unique exact position.
+            if exactPos.count == 1,
+               local.duration <= 0 || exactPos[0].trackTimeMillis == nil {
+                return exactPos[0]
+            }
+        }
+
+        // 2. Normalized title match with duration agreement
+        let normLocal = normalized(local.name)
+        if !normLocal.isEmpty {
+            let titleMatches = candidates.filter { normalized($0.trackName ?? "") == normLocal }
+            if let match = titleMatches.first(where: { durationDiff($0) <= 10 }) {
+                return match
+            }
+        }
+
+        // 3. Unique tight duration match (<= 3s) for sequentially numbered multi-disc rips
+        if local.duration > 0 {
+            let tightDuration = candidates.filter { durationDiff($0) <= 3.0 }
+            if tightDuration.count == 1 {
+                return tightDuration[0]
+            }
+        }
+
+        return nil
     }
 
     func applyManualEdit(
