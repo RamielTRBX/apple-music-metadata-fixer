@@ -4,10 +4,10 @@ struct AppleMusicMetadataFixerApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
-                .frame(minWidth: 620, minHeight: 600)
+                .frame(minWidth: 880, minHeight: 620)
         }
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 680, height: 700)
+        .defaultSize(width: 1040, height: 730)
     }
 }
 
