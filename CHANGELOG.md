@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.0.0 — 2026-12-25
+
+- **Material Design 3 (M3 Expressive) & Frosted Glass UI Redesign**:
+  - Rebuilt the entire desktop UI around official Google Material Design 3 tokens (`MD3ColorScheme`, 5-tier Tonal Surface hierarchy, physics-based Spatial/Effects springs) combined with native macOS `NSVisualEffectView` Gaussian blur depth.
+  - Added expandable **Navigation Rail** with sliding `primaryContainer` active pill, numeric badges, and System / Light / Dark appearance cycling.
+  - Added **Expressive Split Button** (`检查新增 | ▾`) backed by native AppKit `NSMenu`, consolidating all 5 scan scopes and the `先核对再修改` write-mode toggle in one place.
+  - Upgraded all review, track, history, album picker, and candidate views to **M3 Expressive Segmented Lists** with dynamic corner-radius selection morphing, frosted **Floating Toolbar**, **Wavy Linear Progress Indicator**, **Shape-Morphing Loading Indicator**, and **Snackbar** feedback.
+  - Added full desktop keyboard shortcuts (`⌘K`, `⌘R`, `⇧⌘Z`, `⌘1`–`⌘5`, `Esc`) and removed redundant controls and verbose UI copy.
+- **One-Click Whole-Album Apply (`套用整专`)**:
+  - In the candidate resolution sheet, any matched album candidate can now fetch the complete official tracklist and match all tracks in the same local album at once by disc number, track number, and duration.
+- **Compilation & Multi-Disc Boxset Auto-Matching**:
+  - Automatically detects multi-artist compilations (≥3 artists or `Various Artists / 群星`) and multi-disc boxsets, querying by album title and expanding up to 200 official tracks via `lookupCollectionTracks`.
+- **Resilient JXA Write Guard (`-50` Protection)**:
+  - Separated primary metadata writes from `sort*` field updates and added per-track read-only error isolation so restricted cloud or read-only tracks never abort a batch write.
+
 ## 1.5.0 — 2026-12-10
 
 - Added **"先核对再修改" (Review Before Apply)** mode (enabled by default, switchable anytime to automatic apply): preview proposed changes, toggle checkboxes per song, tweak candidates or fields individually, ignore false matches, and confirm-write only selected tracks.
